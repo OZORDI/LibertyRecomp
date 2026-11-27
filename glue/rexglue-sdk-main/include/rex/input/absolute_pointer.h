@@ -86,6 +86,8 @@ class AbsolutePointerService {
  public:
   static constexpr size_t kDefaultMaxQueuedMoves = 128;
 
+  static constexpr size_t kMaxQueuedEvents = 512;
+
   // Latest-position queues remain available to callers that do not interpret
   // trajectories. The production touch service opts into bounded full history.
   explicit AbsolutePointerService(size_t max_queued_moves = kDefaultMaxQueuedMoves,
@@ -95,6 +97,7 @@ class AbsolutePointerService {
                           int32_t safe_area_y, int32_t safe_area_width, int32_t safe_area_height,
                           uint64_t timestamp_ns);
   void SetFocused(bool focused, uint64_t timestamp_ns);
+  void SetSuspended(bool suspended, uint64_t timestamp_ns);
   void SetLogicalSize(float width, float height, uint64_t timestamp_ns = 0);
   void NotifyPhysicalInput(uint64_t timestamp_ns = 0);
 
@@ -154,6 +157,7 @@ class AbsolutePointerService {
                                         int32_t safe_area_x, int32_t safe_area_y,
                                         int32_t safe_area_width, int32_t safe_area_height) const;
   void ResetLocked(uint64_t timestamp_ns);
+  void DiscardHistoryLocked(uint64_t timestamp_ns);
   void QueueEventLocked(const AbsolutePointerEvent& event);
   AbsolutePointerEvent MakeEventLocked(AbsolutePointerPhase phase, const ActivePointer& pointer,
                                        uint64_t timestamp_ns);
@@ -170,6 +174,8 @@ class AbsolutePointerService {
   int32_t safe_area_width_ = 0;
   int32_t safe_area_height_ = 0;
   bool focused_ = false;
+  bool suspended_ = false;
+  uint64_t lifecycle_timestamp_ns_ = 0;
   float logical_width_ = 0.0f;
   float logical_height_ = 0.0f;
   bool touch_seen_ = false;

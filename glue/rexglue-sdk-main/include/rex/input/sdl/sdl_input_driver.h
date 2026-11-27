@@ -111,7 +111,7 @@ class SDLInputDriver final : public InputDriver,
   static bool SDLCALL EventWatch(void* userdata, SDL_Event* event);
   void HandleEvent(const SDL_Event& event);
   void RefreshDeviceInventoryFromUIThread(uint64_t timestamp_ns, bool force = false);
-  void RefreshPointerPresentation(uint64_t timestamp_ns);
+  void RefreshPointerPresentation(uint64_t timestamp_ns, bool refresh_logical_size = false);
   std::optional<std::vector<SDL_JoystickID>> QueryControllerInventory();
   std::unique_lock<std::mutex> DrainAndLock(bool refresh_rumble = true);
   void ReconcileControllerInventoryLocked(const std::vector<SDL_JoystickID>& connected_ids);

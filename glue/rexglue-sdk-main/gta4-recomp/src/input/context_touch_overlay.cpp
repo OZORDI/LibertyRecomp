@@ -7,7 +7,6 @@
 #include <rex/input/absolute_pointer.h>
 #include <rex/ui/image_decode.h>
 
-#include "input/context_touch_settings.h"
 
 namespace gta4::input {
 
@@ -60,7 +59,6 @@ bool ContextTouchOverlay::ResolveIcon(void* context, std::string_view id, Contex
 }
 
 void ContextTouchOverlay::OnDraw(ImGuiIO& io) {
-  (void)FlushContextTouchSettings();
   const auto snapshot = GetContextTouchDrawableOverlaySnapshot();
   repaint_needed_ = snapshot.visible && snapshot.layout.mode != ContextTouchMode::kFrontend &&
                     snapshot.layout.mode != ContextTouchMode::kMap;

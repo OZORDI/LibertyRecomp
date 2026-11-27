@@ -214,6 +214,7 @@ class TouchEvent : public UIEvent {
   float x() const { return x_; }
   float y() const { return y_; }
   float pressure() const { return pressure_; }
+  // Host monotonic time at contact sampling, including time spent in the event queue.
   uint64_t timestamp_ns() const { return timestamp_ns_; }
 
  private:

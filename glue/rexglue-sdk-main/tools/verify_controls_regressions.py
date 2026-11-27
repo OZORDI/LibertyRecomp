@@ -20,7 +20,7 @@ parser.add_argument('--compiler', default='clang++')
 parser.add_argument('--sanitize', action='store_true')
 parser.add_argument('--case', action='append', choices=[
     'touch_runtime', 'coordinator_runtime', 'touch_context_runtime', 'touch_layout_runtime',
-    'touch_pointer_runtime', 'touch_editor_mouse_runtime', 'touch_icon_runtime', 'motion_runtime', 'touch_activity_runtime', 'touch_activity_draw_runtime', 'touch_transport_runtime'])
+    'touch_pointer_runtime', 'touch_editor_mouse_runtime', 'touch_icon_runtime', 'motion_runtime', 'touch_activity_runtime', 'touch_activity_draw_runtime', 'touch_transport_runtime', 'touch_host_runtime', 'touch_settings_runtime'])
 args = parser.parse_args()
 sdk = Path(__file__).resolve().parents[1]
 source = sdk / 'gta4-recomp/src'
@@ -94,7 +94,7 @@ subprocess.run([sys.executable, str(sdk/'tests/regression/controls/touch_icon_sa
 subprocess.run([sys.executable, str(sdk.parent.parent/'tools/tests/generate_touch_activity_samples.py'),
                 '--output', str(out/'touch_activity_samples.h')], check=True)
 results = {}
-for name in ['touch_runtime', 'coordinator_runtime', 'touch_context_runtime', 'touch_layout_runtime', 'touch_pointer_runtime', 'touch_editor_mouse_runtime', 'touch_icon_runtime', 'motion_runtime', 'touch_activity_runtime', 'touch_activity_draw_runtime', 'touch_transport_runtime']:
+for name in ['touch_runtime', 'coordinator_runtime', 'touch_context_runtime', 'touch_layout_runtime', 'touch_pointer_runtime', 'touch_editor_mouse_runtime', 'touch_icon_runtime', 'motion_runtime', 'touch_activity_runtime', 'touch_activity_draw_runtime', 'touch_transport_runtime', 'touch_host_runtime', 'touch_settings_runtime']:
     if args.case and name not in args.case:
         continue
     cpp = sdk/'tests/regression/controls'/f'{name}.cpp'
@@ -108,6 +108,9 @@ for name in ['touch_runtime', 'coordinator_runtime', 'touch_context_runtime', 't
         command += ['-I'+str(sdk/'thirdparty/imgui')]
         command += [str(sdk/'thirdparty/imgui'/f) for f in ['imgui.cpp','imgui_draw.cpp','imgui_tables.cpp','imgui_widgets.cpp']]
         command += [str(source/'input'/f) for f in ['context_touch_activity.cpp','context_touch_activity_layout.cpp','context_touch_layout.cpp','context_touch_draw.cpp']]
+    if name == 'touch_host_runtime':
+        command += ['-I'+str(sdk.parent.parent/'LibertyRecomp/hid'), '-I'+str(sdk/'thirdparty/sdl3/include'),
+                    str(sdk/'src/input/absolute_pointer.cpp')]
     if name == 'touch_transport_runtime':
         command += [str(sdk/'src/input/absolute_pointer.cpp'), str(source/'input/context_touch_activity.cpp')]
     if name == 'touch_activity_runtime':
@@ -135,7 +138,7 @@ for name in ['touch_runtime', 'coordinator_runtime', 'touch_context_runtime', 't
     if compiled.returncode:
         print(compiled.stdout+compiled.stderr)
         raise SystemExit(compiled.returncode)
-    executed = subprocess.run([str(out/name)] + ([str(out)] if name == 'touch_layout_runtime' else []), text=True, capture_output=True)
+    executed = subprocess.run([str(out/name)] + ([str(out)] if name in ['touch_layout_runtime', 'touch_settings_runtime'] else []), text=True, capture_output=True)
     (out/f'{name}.log').write_text(executed.stdout+executed.stderr)
     print(executed.stdout+executed.stderr, end='')
     results[name] = {'compile_exit': compiled.returncode, 'exit': executed.returncode,

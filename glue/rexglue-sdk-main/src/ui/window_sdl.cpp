@@ -25,6 +25,7 @@
 #include <rex/graphics/video_mode_util.h>
 #include <rex/input/input_trace.h>
 #include <rex/input/absolute_pointer.h>
+#include <rex/input/sdl/pointer_clock.h>
 #include <rex/logging.h>
 #include <rex/diagnostics/policy.h>
 #include <rex/platform.h>
@@ -569,11 +570,12 @@ void WindowSDL::HandleWindowEvent(SDL_Event& event) {
     case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
     case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
     case SDL_EVENT_WINDOW_SAFE_AREA_CHANGED:
-      rex::input::GetAbsolutePointerService().CancelAll(event.common.timestamp);
+      rex::input::GetAbsolutePointerService().CancelAll(rex::input::sdl::PointerEventTimestamp(event.common.timestamp));
       break;
+    case SDL_EVENT_WINDOW_FOCUS_LOST:
     case SDL_EVENT_WINDOW_MINIMIZED:
     case SDL_EVENT_WINDOW_HIDDEN:
-      rex::input::GetAbsolutePointerService().SetFocused(false, event.common.timestamp);
+      rex::input::GetAbsolutePointerService().SetFocused(false, rex::input::sdl::PointerEventTimestamp(event.common.timestamp));
       break;
   }
   WindowDestructionReceiver destruction_receiver(this);
@@ -613,9 +615,15 @@ void WindowSDL::HandleWindowEvent(SDL_Event& event) {
     case SDL_EVENT_WINDOW_SAFE_AREA_CHANGED:
       RefreshPhysicalSafeArea();
       break;
-    case SDL_EVENT_WINDOW_FOCUS_GAINED:
+    case SDL_EVENT_WINDOW_FOCUS_GAINED: {
+      int width = 0, height = 0;
+      SDL_GetWindowSizeInPixels(sdl_window_, &width, &height);
+      OnActualSizeUpdate(uint32_t(width), uint32_t(height), destruction_receiver);
+      if (destruction_receiver.IsWindowDestroyed()) break;
+      RefreshPhysicalSafeArea();
       OnFocusUpdate(true, destruction_receiver);
       break;
+    }
     case SDL_EVENT_WINDOW_FOCUS_LOST:
       OnFocusUpdate(false, destruction_receiver);
       break;
@@ -832,7 +840,10 @@ void WindowSDL::HandleMouseEvent(SDL_Event& event) {
 void WindowSDL::HandleTouchEvent(SDL_Event& event) {
   // Trackpads can also emit SDL finger events. Only a direct screen contact
   // may own a game touch control; relative/indirect devices keep mouse semantics.
-  if (SDL_GetTouchDeviceType(event.tfinger.touchID) != SDL_TOUCH_DEVICE_DIRECT) return;
+  // A disconnected device can already be absent from SDL at cancellation.
+  // The pointer service ignores terminal events for unknown device/finger IDs.
+  if (event.type != SDL_EVENT_FINGER_CANCELED &&
+      SDL_GetTouchDeviceType(event.tfinger.touchID) != SDL_TOUCH_DEVICE_DIRECT) return;
   if (event.tfinger.touchID == SDL_MOUSE_TOUCHID) {
     return;
   }
@@ -855,22 +866,15 @@ void WindowSDL::HandleTouchEvent(SDL_Event& event) {
       return;
   }
 
-  int pixel_width = 0;
-  int pixel_height = 0;
-  if (sdl_window_) {
-    SDL_GetWindowSizeInPixels(sdl_window_, &pixel_width, &pixel_height);
-  }
-  if (pixel_width <= 0 || pixel_height <= 0) {
-    pixel_width = int(GetActualPhysicalWidth());
-    pixel_height = int(GetActualPhysicalHeight());
-  }
-  if (pixel_width <= 0 || pixel_height <= 0) {
+  const auto pixel_width = GetActualPhysicalWidth();
+  const auto pixel_height = GetActualPhysicalHeight();
+  if (!pixel_width || !pixel_height) {
     return;
   }
 
   TouchEvent touch(this, uint64_t(event.tfinger.touchID), uint64_t(event.tfinger.fingerID), action,
                    event.tfinger.x * float(pixel_width), event.tfinger.y * float(pixel_height),
-                   event.tfinger.pressure, event.tfinger.timestamp);
+                   event.tfinger.pressure, rex::input::sdl::PointerEventTimestamp(event.tfinger.timestamp));
   WindowDestructionReceiver destruction_receiver(this);
   OnTouchEvent(touch, destruction_receiver);
 }

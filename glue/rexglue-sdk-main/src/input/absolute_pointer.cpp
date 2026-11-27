@@ -241,7 +241,7 @@ void AbsolutePointerService::UpdatePresentation(const rex::ui::GuestOutputTransf
                                        safe_area_height)) {
     return;
   }
-  ResetLocked(timestamp_ns);
+  DiscardHistoryLocked(timestamp_ns);
   transform_ = transform;
   safe_area_x_ = safe_area_x;
   safe_area_y_ = safe_area_y;
@@ -251,18 +251,30 @@ void AbsolutePointerService::UpdatePresentation(const rex::ui::GuestOutputTransf
 
 void AbsolutePointerService::SetFocused(bool focused, uint64_t timestamp_ns) {
   std::lock_guard lock(mutex_);
-  if (focused_ == focused) {
+  if (suspended_ || timestamp_ns < lifecycle_timestamp_ns_ || focused_ == focused) {
     return;
   }
-  ResetLocked(timestamp_ns);
+  if (focused) ResetLocked(timestamp_ns);
+  else DiscardHistoryLocked(timestamp_ns);
   focused_ = focused;
+}
+
+void AbsolutePointerService::SetSuspended(bool suspended, uint64_t timestamp_ns) {
+  std::lock_guard lock(mutex_);
+  if (timestamp_ns < lifecycle_timestamp_ns_) return;
+  lifecycle_timestamp_ns_ = timestamp_ns;
+  suspended_ = suspended;
+  if (suspended && focused_) {
+    DiscardHistoryLocked(timestamp_ns);
+    focused_ = false;
+  }
 }
 
 void AbsolutePointerService::SetLogicalSize(float width, float height, uint64_t timestamp_ns) {
   if (!std::isfinite(width) || !std::isfinite(height) || width <= 0.0f || height <= 0.0f) return;
   std::lock_guard lock(mutex_);
   if (logical_width_ == width && logical_height_ == height) return;
-  ResetLocked(timestamp_ns);
+  DiscardHistoryLocked(timestamp_ns);
   logical_width_ = width;
   logical_height_ = height;
 }
@@ -352,7 +364,42 @@ void AbsolutePointerService::QueueEventLocked(const AbsolutePointerEvent& event)
   ++queued_move_count_;
 }
 
+void AbsolutePointerService::DiscardHistoryLocked(uint64_t timestamp_ns) {
+  if (events_.empty() && active_pointers_.empty()) {
+    ++generation_;
+    return;
+  }
+  // A Down still in the queue has never reached the consumer. Every other
+  // contact is either live or has a terminal edge waiting to be delivered.
+  std::unordered_set<uint64_t> pending_downs;
+  std::deque<AbsolutePointerEvent> cancellations;
+  for (const auto& event : events_) {
+    if (event.phase == AbsolutePointerPhase::kDown) {
+      pending_downs.insert(event.pointer_id);
+    } else if ((event.phase == AbsolutePointerPhase::kUp || event.phase == AbsolutePointerPhase::kCancel) &&
+               !pending_downs.contains(event.pointer_id)) {
+      auto cancel = event;
+      cancel.phase = AbsolutePointerPhase::kCancel;
+      if (event.phase != AbsolutePointerPhase::kCancel) cancel.timestamp_ns = timestamp_ns;
+      cancel.sequence = next_sequence_++;
+      cancellations.push_back(cancel);
+    }
+  }
+  for (const auto& [source, pointer] : active_pointers_) {
+    if (!pending_downs.contains(pointer.pointer_id))
+      cancellations.push_back(MakeEventLocked(AbsolutePointerPhase::kCancel, pointer, timestamp_ns));
+  }
+  events_.swap(cancellations);
+  queued_move_count_ = 0;
+  active_pointers_.clear();
+  ++generation_;
+}
+
 void AbsolutePointerService::ResetLocked(uint64_t timestamp_ns) {
+  if (events_.size() + active_pointers_.size() > kMaxQueuedEvents) {
+    DiscardHistoryLocked(timestamp_ns);
+    return;
+  }
   for (const auto& [source, pointer] : active_pointers_) {
     (void)source;
     QueueEventLocked(MakeEventLocked(AbsolutePointerPhase::kCancel, pointer, timestamp_ns));
@@ -373,7 +420,7 @@ void AbsolutePointerService::SubmitPointer(uint64_t source_device_id, uint64_t s
   }
 
   std::lock_guard lock(mutex_);
-  if (!focused_ || !transform_.IsValid()) {
+  if (!focused_ || timestamp_ns < lifecycle_timestamp_ns_ || !transform_.IsValid()) {
     return;
   }
 
@@ -383,11 +430,18 @@ void AbsolutePointerService::SubmitPointer(uint64_t source_device_id, uint64_t s
   const float logical_x = physical_x * logical_width / float(transform_.surface_width);
   const float logical_y = physical_y * logical_height / float(transform_.surface_height);
   auto active = active_pointers_.find(source);
+  if (active == active_pointers_.end() && phase != AbsolutePointerPhase::kDown) return;
+  if (events_.size() >= kMaxQueuedEvents ||
+      (phase == AbsolutePointerPhase::kDown && active_pointers_.size() >= kMaxQueuedEvents)) {
+    DiscardHistoryLocked(timestamp_ns);
+    return;
+  }
   if (phase == AbsolutePointerPhase::kDown) {
     touch_seen_ = true;
     physical_input_latest_ = false;
     if (active != active_pointers_.end()) {
       ResetLocked(timestamp_ns);
+      if (events_.size() >= kMaxQueuedEvents) return;
     }
     ActivePointer pointer;
     pointer.pointer_id = next_pointer_id_++;
@@ -397,9 +451,6 @@ void AbsolutePointerService::SubmitPointer(uint64_t source_device_id, uint64_t s
     pointer.logical_y = logical_y;
     active_pointers_.emplace(source, pointer);
     QueueEventLocked(MakeEventLocked(phase, pointer, timestamp_ns));
-    return;
-  }
-  if (active == active_pointers_.end()) {
     return;
   }
 
@@ -429,7 +480,7 @@ void AbsolutePointerService::SubmitPointer(uint64_t source_device_id, uint64_t s
 
 void AbsolutePointerService::CancelAll(uint64_t timestamp_ns) {
   std::lock_guard lock(mutex_);
-  ResetLocked(timestamp_ns);
+  DiscardHistoryLocked(timestamp_ns);
 }
 
 bool AbsolutePointerService::TryDequeue(AbsolutePointerEvent* out_event) noexcept {

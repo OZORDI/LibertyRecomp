@@ -17,7 +17,7 @@
 #include <rex/chrono/clock.h>
 #include <rex/cvar.h>
 #include <rex/input/absolute_pointer.h>
-#include <rex/input/pointer_clock.h>
+#include <rex/input/sdl/pointer_clock.h>
 #include <rex/input/flags.h>
 #include <rex/input/input_trace.h>
 #include <rex/input/sdl/sdl_input_driver.h>
@@ -161,11 +161,11 @@ void SDLInputDriver::OnWindowAvailable(rex::ui::Window* window) {
       }
       SDL_Gamepad_initialized_ = true;
 
-      const uint64_t inventory_timestamp_ns = SDL_GetTicksNS();
+      const uint64_t inventory_timestamp_ns = PointerMonotonicNanoseconds();
       RefreshDeviceInventoryFromUIThread(inventory_timestamp_ns, true);
       GetAbsolutePointerService().SetFocused(attached_window_->HasFocus(), inventory_timestamp_ns);
       sony::GetService().SetFocused(attached_window_->HasFocus());
-      RefreshPointerPresentation(inventory_timestamp_ns);
+      RefreshPointerPresentation(inventory_timestamp_ns, true);
 
       // Load custom controller mappings if available
       if (!REXCVAR_GET(hid_mappings_file).empty()) {
@@ -200,7 +200,7 @@ void SDLInputDriver::OnClosing(rex::ui::UIEvent&) {
     ui_callback_alive_->store(false, std::memory_order_release);
     StopSonyWorker();
     sony::GetService().SetFocused(false);
-    GetAbsolutePointerService().SetFocused(false, SDL_GetTicksNS());
+    GetAbsolutePointerService().SetFocused(false, PointerMonotonicNanoseconds());
     attached_window_->RemoveInputListener(this);
     attached_window_->RemoveListener(this);
     if (event_watch_installed_) {
@@ -231,23 +231,23 @@ void SDLInputDriver::OnClosing(rex::ui::UIEvent&) {
 
 void SDLInputDriver::OnLostFocus(rex::ui::UISetupEvent&) {
   sony::GetService().SetFocused(false);
-  GetAbsolutePointerService().SetFocused(false, SDL_GetTicksNS());
+  GetAbsolutePointerService().SetFocused(false, PointerMonotonicNanoseconds());
 }
 
 void SDLInputDriver::OnGotFocus(rex::ui::UISetupEvent&) {
   sony::GetService().SetFocused(true);
-  const uint64_t timestamp_ns = SDL_GetTicksNS();
+  const uint64_t timestamp_ns = PointerMonotonicNanoseconds();
   GetAbsolutePointerService().SetFocused(true, timestamp_ns);
   RefreshDeviceInventoryFromUIThread(timestamp_ns, true);
-  RefreshPointerPresentation(timestamp_ns);
+  RefreshPointerPresentation(timestamp_ns, true);
 }
 
 void SDLInputDriver::OnDpiChanged(rex::ui::UISetupEvent&) {
-  RefreshPointerPresentation(SDL_GetTicksNS());
+  RefreshPointerPresentation(PointerMonotonicNanoseconds(), true);
 }
 
 void SDLInputDriver::OnResize(rex::ui::UISetupEvent&) {
-  RefreshPointerPresentation(SDL_GetTicksNS());
+  RefreshPointerPresentation(PointerMonotonicNanoseconds(), true);
 }
 
 void SDLInputDriver::OnTouchEvent(rex::ui::TouchEvent& event) {
@@ -269,8 +269,7 @@ void SDLInputDriver::OnTouchEvent(rex::ui::TouchEvent& event) {
       return;
   }
 
-  const uint64_t source_now = SDL_GetTicksNS();
-  const uint64_t timestamp = RebasePointerTimestamp(event.timestamp_ns(), source_now, PointerMonotonicNanoseconds());
+  const uint64_t timestamp = event.timestamp_ns();
   RefreshPointerPresentation(timestamp);
   GetAbsolutePointerService().SubmitPointer(event.device_id(), event.pointer_id(), phase, event.x(),
                                             event.y(), event.pressure(), timestamp);
@@ -314,16 +313,17 @@ bool SDLCALL SDLInputDriver::EventWatch(void* userdata, SDL_Event* event) {
     case SDL_EVENT_TERMINATING:
       static_cast<SDLInputDriver*>(userdata)->pointer_foreground_refresh_pending_.store(
           false, std::memory_order_release);
-      GetAbsolutePointerService().SetFocused(false, event->common.timestamp);
+      GetAbsolutePointerService().SetSuspended(true, PointerEventTimestamp(event->common.timestamp));
       break;
     case SDL_EVENT_DID_ENTER_FOREGROUND: {
       auto* self = static_cast<SDLInputDriver*>(userdata);
+      GetAbsolutePointerService().SetSuspended(false, PointerEventTimestamp(event->common.timestamp));
       self->pointer_foreground_refresh_pending_.store(true, std::memory_order_release);
       self->physical_device_inventory_.MarkDirty();
       break;
     }
   }
-  if (physical_activity) GetAbsolutePointerService().NotifyPhysicalInput(event->common.timestamp);
+  if (physical_activity) GetAbsolutePointerService().NotifyPhysicalInput(PointerEventTimestamp(event->common.timestamp));
   const bool controller_event =
       type == SDL_EVENT_GAMEPAD_ADDED || type == SDL_EVENT_GAMEPAD_REMOVED;
   const bool pointer_keyboard_inventory_event = type == SDL_EVENT_KEYBOARD_ADDED ||
@@ -347,8 +347,10 @@ bool SDLCALL SDLInputDriver::EventWatch(void* userdata, SDL_Event* event) {
 void SDLInputDriver::RefreshDeviceInventoryFromUIThread(uint64_t timestamp_ns, bool force) {
   physical_device_inventory_.Refresh(timestamp_ns, force);
   if (pointer_foreground_refresh_pending_.exchange(false, std::memory_order_acq_rel) &&
-      attached_window_)
+      attached_window_) {
     GetAbsolutePointerService().SetFocused(attached_window_->HasFocus(), timestamp_ns);
+    RefreshPointerPresentation(timestamp_ns, true);
+  }
 }
 
 std::optional<std::vector<SDL_JoystickID>> SDLInputDriver::QueryControllerInventory() {
@@ -371,20 +373,26 @@ std::optional<std::vector<SDL_JoystickID>> SDLInputDriver::QueryControllerInvent
   return inventory;
 }
 
-void SDLInputDriver::RefreshPointerPresentation(uint64_t timestamp_ns) {
+void SDLInputDriver::RefreshPointerPresentation(uint64_t timestamp_ns, bool refresh_logical_size) {
   if (!attached_window_) {
     return;
+  }
+  auto& service = GetAbsolutePointerService();
+  if (!attached_window_->GetActualPhysicalWidth() || !attached_window_->GetActualPhysicalHeight()) {
+    service.UpdatePresentation({}, 0, 0, 0, 0, timestamp_ns);
+    return;
+  }
+  if (refresh_logical_size) {
+    service.SetLogicalSize(float(attached_window_->GetActualLogicalWidth()),
+                           float(attached_window_->GetActualLogicalHeight()), timestamp_ns);
   }
   int32_t safe_x = 0;
   int32_t safe_y = 0;
   int32_t safe_width = 0;
   int32_t safe_height = 0;
   attached_window_->GetPhysicalSafeArea(safe_x, safe_y, safe_width, safe_height);
-  GetAbsolutePointerService().SetLogicalSize(float(attached_window_->GetActualLogicalWidth()),
-      float(attached_window_->GetActualLogicalHeight()), timestamp_ns);
-  GetAbsolutePointerService().UpdatePresentation(attached_window_->GetGuestOutputTransform(),
-                                                 safe_x, safe_y, safe_width, safe_height,
-                                                 timestamp_ns);
+  service.UpdatePresentation(attached_window_->GetGuestOutputTransform(), safe_x, safe_y,
+                             safe_width, safe_height, timestamp_ns);
 }
 
 X_RESULT SDLInputDriver::GetCapabilities(uint32_t user_index, uint32_t flags,
@@ -1221,7 +1229,7 @@ void SDLInputDriver::QueueControllerUpdate() {
           if (!alive->load(std::memory_order_acquire)) return;
           SDL_PumpEvents();
           if (!alive->load(std::memory_order_acquire)) return;
-          const uint64_t timestamp_ns = SDL_GetTicksNS();
+          const uint64_t timestamp_ns = PointerMonotonicNanoseconds();
           RefreshDeviceInventoryFromUIThread(timestamp_ns);
           RefreshPointerPresentation(timestamp_ns);
           sdl_pumpevents_queued_ = false;

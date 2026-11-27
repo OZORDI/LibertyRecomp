@@ -2,11 +2,16 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <cstdio>
 #include <fstream>
 #include <iomanip>
 #include <mutex>
 #include <sstream>
+#include <thread>
 #include <vector>
 
 namespace gta4::input {
@@ -23,12 +28,58 @@ struct Placement {
   float radius = 0.0f;
 };
 
+constexpr size_t kMaxPlacements = 1024;
+
 std::mutex g_mutex;
 ContextTouchPreferences g_preferences;
 std::vector<Placement> g_placements;
 std::filesystem::path g_path;
 std::atomic<bool> g_editor{false};
 bool g_dirty = false;
+uint64_t g_revision = 0;
+std::mutex g_write_mutex;
+std::condition_variable g_save_requested;
+
+class SettingsWriter {
+ public:
+  SettingsWriter() : thread_([this] { Run(); }) {}
+  ~SettingsWriter() {
+    {
+      std::lock_guard lock(g_mutex);
+      stopping_ = true;
+    }
+    g_save_requested.notify_one();
+    thread_.join();
+  }
+
+ private:
+  void Run() {
+    std::unique_lock lock(g_mutex);
+    while (!stopping_) {
+      g_save_requested.wait(lock, [this] { return stopping_ || (g_dirty && !g_path.empty()); });
+      if (stopping_) break;
+      // Batch a burst of placement edits without postponing a save indefinitely.
+      g_save_requested.wait_for(lock, std::chrono::milliseconds(100), [this] { return stopping_; });
+      if (stopping_) break;
+      lock.unlock();
+      const bool saved = FlushContextTouchSettings();
+      lock.lock();
+      if (!saved)
+        g_save_requested.wait_for(lock, std::chrono::seconds(1), [this] { return stopping_; });
+    }
+    lock.unlock();
+    FlushContextTouchSettings();
+  }
+
+  bool stopping_ = false;
+  std::thread thread_;
+};
+
+void MarkDirtyLocked() {
+  ++g_revision;
+  g_dirty = true;
+  g_save_requested.notify_one();
+}
 
 float Bounded(float value, float low, float high, float fallback) {
   return std::isfinite(value) ? std::clamp(value, low, high) : fallback;
@@ -83,23 +134,119 @@ bool Overlaps(const ContextTouchControl& a, const ContextTouchControl& b) {
   return dx * dx + dy * dy < sum * sum;
 }
 
+using ReplaceFile = void (*)(const std::filesystem::path&, const std::filesystem::path&,
+                             std::error_code&);
+
+std::filesystem::path PreviousSettingsPath(std::filesystem::path path) {
+  path += ".previous";
+  return path;
+}
+
+void PublishSettingsFile(const std::filesystem::path& temporary, const std::filesystem::path& path,
+                         std::error_code& error) {
+  std::filesystem::rename(temporary, path, error);
+  if (error != std::errc::file_exists) return;
+
+  // libnx filesystems can only rename to an unused name. Keep a complete
+  // readable version through both renames, including interruption between them.
+  std::error_code recovery;
+  if (!std::filesystem::is_regular_file(path, recovery)) return;
+  auto previous = PreviousSettingsPath(path);
+  std::filesystem::remove(previous, recovery);
+  if (recovery) return;
+  std::filesystem::rename(path, previous, error);
+  if (error) return;
+  std::filesystem::rename(temporary, path, error);
+  if (error) std::filesystem::rename(previous, path, recovery);
+}
+
+bool WriteSettings(const std::filesystem::path& path, const ContextTouchPreferences& p,
+                   const std::vector<Placement>& placements, ReplaceFile replace) {
+  std::error_code error;
+  if (!path.parent_path().empty()) std::filesystem::create_directories(path.parent_path(), error);
+  if (error) return false;
+  std::ostringstream file;
+  file << std::setprecision(9) << "liberty-touch 1\npreferences " << p.button_scale << ' '
+       << p.opacity << ' ' << p.camera_sensitivity << ' ' << p.aim_sensitivity << ' '
+       << p.vehicle_sensitivity << ' ' << p.flight_sensitivity << ' ' << p.left_handed << ' '
+       << p.floating_stick << ' ' << p.invert_camera_y << ' ' << p.haptics << '\n';
+  for (const auto& item : placements) {
+    file << "placement " << static_cast<unsigned>(item.mode) << ' '
+         << static_cast<unsigned>(item.action) << ' ' << item.portrait << ' '
+         << item.left_handed << ' ' << item.large_screen << ' ' << item.x << ' ' << item.y
+         << ' ' << item.radius << '\n';
+  }
+  if (!file) return false;
+  const std::string contents = file.str();
+  // Exclusive creation also isolates concurrent app instances and leftover
+  // files from interrupted saves. All candidates are on the destination volume.
+  auto ticket = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+  std::filesystem::path temporary;
+  std::FILE* output;
+  do {
+    temporary = path;
+    temporary += ".tmp." + std::to_string(ticket++);
+#ifdef _WIN32
+    output = _wfopen(temporary.c_str(), L"wbx");
+#else
+    output = std::fopen(temporary.c_str(), "wbx");
+#endif
+  } while (!output && errno == EEXIST);
+  if (!output) return false;
+  const bool written = std::fwrite(contents.data(), 1, contents.size(), output) == contents.size();
+  const bool closed = std::fclose(output) == 0;
+  if (written && closed) {
+    // Both names are on the same volume. A failed replacement leaves the
+    // previously committed file available for the next launch.
+    replace(temporary, path, error);
+    if (!error) return true;
+  }
+  std::filesystem::remove(temporary, error);
+  return false;
+}
+
+// g_write_mutex serializes publication, including a switch of configuration path.
+bool SavePendingSettings(ReplaceFile replace = PublishSettingsFile) {
+  std::unique_lock lock(g_mutex);
+  if (!g_dirty) return true;
+  if (g_path.empty()) return false;
+  const auto revision = g_revision;
+  const auto path = g_path;
+  const auto preferences = g_preferences;
+  const auto placements = g_placements;
+  lock.unlock();
+  if (!WriteSettings(path, preferences, placements, replace)) return false;
+  lock.lock();
+  if (revision == g_revision) g_dirty = false;
+  return true;
+}
+
 }  // namespace
 
 void ConfigureContextTouchSettings(const std::filesystem::path& path) noexcept {
   try {
-    std::lock_guard lock(g_mutex);
+    static SettingsWriter worker;
+    std::lock_guard writer(g_write_mutex);
+    std::unique_lock lock(g_mutex);
     if (g_path == path) return;
+    while (g_dirty && !g_path.empty()) {
+      lock.unlock();
+      if (!SavePendingSettings()) return;
+      lock.lock();
+    }
     g_path = path;
     g_preferences = {};
     g_placements.clear();
     g_dirty = false;
     std::ifstream file(path);
+    if (!file && !std::filesystem::exists(path)) file.open(PreviousSettingsPath(path));
     std::string magic;
     unsigned version = 0;
     if (!(file >> magic >> version) || magic != "liberty-touch" || version != 1) return;
     std::string line;
+    std::getline(file, line);  // Remainder of the version header.
     size_t lines = 0;
-    while (std::getline(file, line) && ++lines <= 1024) {
+    while (lines++ <= kMaxPlacements && std::getline(file, line)) {
       std::istringstream row(line);
       std::string kind;
       row >> kind;
@@ -117,7 +264,7 @@ void ConfigureContextTouchSettings(const std::filesystem::path& path) noexcept {
             action >= static_cast<unsigned>(TouchAction::kCount)) continue;
         p.mode = static_cast<ContextTouchMode>(mode);
         p.action = static_cast<TouchAction>(action);
-        if (ValidPlacement(p)) g_placements.push_back(p);
+        if (ValidPlacement(p) && g_placements.size() < kMaxPlacements) g_placements.push_back(p);
       }
     }
   } catch (...) {
@@ -133,44 +280,13 @@ ContextTouchPreferences GetContextTouchPreferences() noexcept {
 void SetContextTouchPreferences(ContextTouchPreferences p) noexcept {
   std::lock_guard lock(g_mutex);
   g_preferences = Sanitize(p);
-  g_dirty = true;
+  MarkDirtyLocked();
 }
 
 bool FlushContextTouchSettings() noexcept {
   try {
-    std::lock_guard lock(g_mutex);
-    if (!g_dirty) return true;
-    if (g_path.empty()) return false;
-    std::error_code error;
-    if (!g_path.parent_path().empty()) std::filesystem::create_directories(g_path.parent_path(), error);
-    if (error) return false;
-    auto temporary = g_path;
-    temporary += ".tmp";
-    std::ofstream file(temporary, std::ios::trunc);
-    if (!file) return false;
-    const auto& p = g_preferences;
-    file << std::setprecision(9) << "liberty-touch 1\npreferences " << p.button_scale << ' '
-         << p.opacity << ' ' << p.camera_sensitivity << ' ' << p.aim_sensitivity << ' '
-         << p.vehicle_sensitivity << ' ' << p.flight_sensitivity << ' ' << p.left_handed << ' '
-         << p.floating_stick << ' ' << p.invert_camera_y << ' ' << p.haptics << '\n';
-    for (const auto& item : g_placements) {
-      file << "placement " << static_cast<unsigned>(item.mode) << ' '
-           << static_cast<unsigned>(item.action) << ' ' << item.portrait << ' '
-           << item.left_handed << ' ' << item.large_screen << ' ' << item.x << ' ' << item.y
-           << ' ' << item.radius << '\n';
-    }
-    file.close();
-    if (!file) return false;
-    std::filesystem::rename(temporary, g_path, error);
-    if (error) {
-      // Windows does not replace an existing destination with filesystem::rename.
-      error.clear();
-      std::filesystem::copy_file(temporary, g_path, std::filesystem::copy_options::overwrite_existing, error);
-      if (error) return false;
-      std::filesystem::remove(temporary, error);
-    }
-    g_dirty = false;
-    return true;
+    std::lock_guard writer(g_write_mutex);
+    return SavePendingSettings();
   } catch (...) {
     return false;
   }
@@ -228,13 +344,13 @@ bool SetContextTouchPlacement(const ContextTouchLayout& layout, TouchAction acti
     for (auto& existing : g_placements) {
       if (existing.action == action && SameProfile(existing, layout)) {
         existing = p;
-        g_dirty = true;
+        MarkDirtyLocked();
         return true;
       }
     }
-    if (g_placements.size() >= 1024) return false;
+    if (g_placements.size() >= kMaxPlacements) return false;
     g_placements.push_back(p);
-    g_dirty = true;
+    MarkDirtyLocked();
     return true;
   } catch (...) {
     return false;
@@ -244,7 +360,7 @@ bool SetContextTouchPlacement(const ContextTouchLayout& layout, TouchAction acti
 void RestoreContextTouchLayout(const ContextTouchLayout& layout) noexcept {
   std::lock_guard lock(g_mutex);
   std::erase_if(g_placements, [&](const Placement& p) { return SameProfile(p, layout); });
-  g_dirty = true;
+  MarkDirtyLocked();
 }
 
 void HandleContextTouchEditorAction(TouchAction action, const ContextTouchLayout& layout) noexcept {

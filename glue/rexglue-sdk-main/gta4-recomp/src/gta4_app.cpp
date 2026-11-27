@@ -1106,7 +1106,6 @@ bool GTA4App::RequiresSynchronizedInitialThreadResume() const {
 
 bool GTA4App::OnWindowCloseRequested() {
   gta4::streaming::FinishTrace();
-  (void)gta4::input::FlushContextTouchSettings();
   return true;
 }
 
@@ -1116,8 +1115,8 @@ void GTA4App::OnShutdown() {
     entitlement_service_->SetConnectionRestoredHandler({});
     entitlement_service_ = nullptr;
   }
-  (void)gta4::input::FlushContextTouchSettings();
   gta4::input::ShutdownContextTouchControls();
+  (void)gta4::input::FlushContextTouchSettings();
   context_touch_overlay_.reset();
   rex::ui::UnregisterBind("bind_gta4_all_chat");
   rex::ui::UnregisterBind("bind_gta4_team_chat");

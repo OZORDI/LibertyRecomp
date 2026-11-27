@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <cmath>
 #include <deque>
 #include <mutex>
@@ -19,6 +18,7 @@
 #if !REX_PLATFORM_CONSOLE
 #include <SDL3/SDL.h>
 #include <rex/input/sdl/physical_device_inventory.h>
+#include <rex/input/sdl/pointer_clock.h>
 #elif REX_PLATFORM_NX
 #include <switch.h>
 #endif
@@ -38,15 +38,13 @@ float safe_width = 0.0f;
 float safe_height = 0.0f;
 rex::ui::GuestOutputTransform presentation;
 
-uint64_t Timestamp() {
-  return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-      std::chrono::steady_clock::now().time_since_epoch()).count());
-}
-
 void PublishGeometryLocked(uint64_t timestamp) {
   auto& service = rex::input::GetAbsolutePointerService();
   service.SetLogicalSize(logical_width, logical_height, timestamp);
-  if (!presentation.IsValid() || logical_width <= 0.0f || logical_height <= 0.0f) return;
+  if (!presentation.IsValid() || logical_width <= 0.0f || logical_height <= 0.0f) {
+    service.UpdatePresentation({}, 0, 0, 0, 0, timestamp);
+    return;
+  }
   const float scale_x = float(presentation.surface_width) / logical_width;
   const float scale_y = float(presentation.surface_height) / logical_height;
   service.UpdatePresentation(presentation, int32_t(std::lround(safe_x * scale_x)),
@@ -57,19 +55,34 @@ void PublishGeometryLocked(uint64_t timestamp) {
 #if !REX_PLATFORM_CONSOLE
 SDL_Window* sdl_window = nullptr;
 std::mutex event_mutex;
-std::deque<SDL_Event> pending_events;
+SDL_WindowID attached_window_id = 0;  // Protected by event_mutex.
+int pixel_width = 0, pixel_height = 0;  // Main thread only.
+
+enum class EventKind { kTouch, kPhysical, kGeometry, kFocusLost, kFocusGained };
+struct PendingEvent {
+  EventKind kind;
+  SDL_TouchFingerEvent finger{};
+  uint64_t timestamp;
+};
+std::deque<PendingEvent> pending_events;
 bool pending_touch_history_lost = false;
 rex::input::sdl::PhysicalDeviceInventory sdl_device_inventory;
 
 void RefreshSDLGeometry(uint64_t timestamp) {
-  if (!sdl_window) return;
+  pixel_width = pixel_height = 0;
   int width = 0, height = 0, pixels_x = 0, pixels_y = 0;
-  SDL_GetWindowSize(sdl_window, &width, &height);
-  SDL_GetWindowSizeInPixels(sdl_window, &pixels_x, &pixels_y);
+  if (sdl_window) {
+    SDL_GetWindowSize(sdl_window, &width, &height);
+    SDL_GetWindowSizeInPixels(sdl_window, &pixels_x, &pixels_y);
+  }
   if (width <= 0 || height <= 0 || pixels_x <= 0 || pixels_y <= 0) {
-    rex::input::GetAbsolutePointerService().CancelAll(timestamp);
+    std::lock_guard lock(geometry_mutex);
+    logical_width = logical_height = 0;
+    PublishGeometryLocked(timestamp);
     return;
   }
+  pixel_width = pixels_x;
+  pixel_height = pixels_y;
   SDL_Rect safe{0, 0, width, height};
   SDL_Rect reported_safe{};
   if (SDL_GetWindowSafeArea(sdl_window, &reported_safe) &&
@@ -172,13 +185,13 @@ void Initialize(const std::filesystem::path& settings_path) {
 }
 
 void Cancel() {
-  rex::input::GetAbsolutePointerService().SetFocused(false, Timestamp());
-  gta4::input::FlushContextTouchSettings();
+  rex::input::GetAbsolutePointerService().SetFocused(false, rex::input::PointerMonotonicNanoseconds());
 }
 
 void Shutdown() {
   Cancel();
   gta4::input::ShutdownContextTouchControls();
+  gta4::input::FlushContextTouchSettings();
 #if REX_PLATFORM_NX
   if (switch_usb_initialized) usbHsExit();
   switch_usb_initialized = false;
@@ -194,13 +207,20 @@ void UpdatePresentation(uint32_t width, uint32_t height,
       (int32_t(width) - int32_t(output_width)) / 2,
       (int32_t(height) - int32_t(output_height)) / 2,
       output_width, output_height, output_width, output_height};
-  PublishGeometryLocked(Timestamp());
+  PublishGeometryLocked(rex::input::PointerMonotonicNanoseconds());
 }
 
 void AttachSDLWindow(SDL_Window* window) {
 #if !REX_PLATFORM_CONSOLE
   sdl_window = window;
-  const uint64_t timestamp = SDL_GetTicksNS();
+  {
+    std::lock_guard lock(event_mutex);
+    attached_window_id = window ? SDL_GetWindowID(window) : 0;
+    pending_events.clear();
+    pending_touch_history_lost = false;
+  }
+  const uint64_t timestamp = rex::input::PointerMonotonicNanoseconds();
+  rex::input::GetAbsolutePointerService().CancelAll(timestamp);
   RefreshSDLGeometry(timestamp);
   if (window) sdl_device_inventory.Refresh(timestamp, true);
   rex::input::GetAbsolutePointerService().SetFocused(
@@ -210,75 +230,73 @@ void AttachSDLWindow(SDL_Window* window) {
 #endif
 }
 
-static void ProcessSDLEvent(const SDL_Event& event) {
+void OnSDLEvent(const SDL_Event& event) {
 #if !REX_PLATFORM_CONSOLE
-  if (!sdl_window) return;
-  auto& service = rex::input::GetAbsolutePointerService();
-  const uint64_t timestamp = event.common.timestamp;
-  const SDL_WindowID id = SDL_GetWindowID(sdl_window);
-  if (event.type >= SDL_EVENT_WINDOW_FIRST && event.type <= SDL_EVENT_WINDOW_LAST &&
-      event.window.windowID != id) return;
+  EventKind kind;
+  SDL_WindowID id = 0;
   switch (event.type) {
     case SDL_EVENT_FINGER_DOWN:
     case SDL_EVENT_FINGER_MOTION:
     case SDL_EVENT_FINGER_UP:
-    case SDL_EVENT_FINGER_CANCELED: {
-      if (event.tfinger.windowID != id ||
-          SDL_GetTouchDeviceType(event.tfinger.touchID) != SDL_TOUCH_DEVICE_DIRECT) return;
-      const uint64_t source_now = SDL_GetTicksNS();
-      const uint64_t pointer_timestamp = rex::input::RebasePointerTimestamp(timestamp, source_now, Timestamp());
-      RefreshSDLGeometry(pointer_timestamp);
-      int width = 0, height = 0;
-      SDL_GetWindowSizeInPixels(sdl_window, &width, &height);
-      const auto phase = event.type == SDL_EVENT_FINGER_DOWN ? rex::input::AbsolutePointerPhase::kDown :
-          event.type == SDL_EVENT_FINGER_MOTION ? rex::input::AbsolutePointerPhase::kMove :
-          event.type == SDL_EVENT_FINGER_UP ? rex::input::AbsolutePointerPhase::kUp :
-          rex::input::AbsolutePointerPhase::kCancel;
-      service.SubmitPointer(uint64_t(event.tfinger.touchID), uint64_t(event.tfinger.fingerID),
-          phase, event.tfinger.x * float(width), event.tfinger.y * float(height),
-          event.tfinger.pressure, pointer_timestamp);
+    case SDL_EVENT_FINGER_CANCELED:
+      id = event.tfinger.windowID;
+      if (!id && event.type != SDL_EVENT_FINGER_CANCELED) return;
+      kind = EventKind::kTouch;
       break;
-    }
     case SDL_EVENT_KEY_DOWN:
     case SDL_EVENT_KEY_UP:
-      if (event.key.windowID == id && event.key.which != 0) service.NotifyPhysicalInput(timestamp);
+      if (!event.key.windowID || !event.key.which) return;
+      id = event.key.windowID;
+      kind = EventKind::kPhysical;
       break;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
     case SDL_EVENT_MOUSE_BUTTON_UP:
-      if (event.button.windowID == id && rex::input::sdl::IsPhysicalMouseId(event.button.which))
-        service.NotifyPhysicalInput(timestamp);
+      if (!event.button.windowID || !rex::input::sdl::IsPhysicalMouseId(event.button.which)) return;
+      id = event.button.windowID;
+      kind = EventKind::kPhysical;
       break;
     case SDL_EVENT_MOUSE_MOTION:
-      if (event.motion.windowID == id && rex::input::sdl::IsPhysicalMouseId(event.motion.which) &&
-          (event.motion.xrel != 0.0f || event.motion.yrel != 0.0f))
-        service.NotifyPhysicalInput(timestamp);
+      if (!event.motion.windowID || !rex::input::sdl::IsPhysicalMouseId(event.motion.which) ||
+          (event.motion.xrel == 0 && event.motion.yrel == 0)) return;
+      id = event.motion.windowID;
+      kind = EventKind::kPhysical;
       break;
     case SDL_EVENT_MOUSE_WHEEL:
-      if (event.wheel.windowID == id && rex::input::sdl::IsPhysicalMouseId(event.wheel.which))
-        service.NotifyPhysicalInput(timestamp);
-      break;
-    case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
-    case SDL_EVENT_GAMEPAD_BUTTON_UP:
-      service.NotifyPhysicalInput(timestamp);
+      if (!event.wheel.windowID || !rex::input::sdl::IsPhysicalMouseId(event.wheel.which)) return;
+      id = event.wheel.windowID;
+      kind = EventKind::kPhysical;
       break;
     case SDL_EVENT_GAMEPAD_AXIS_MOTION:
-      if (std::abs(int(event.gaxis.value)) > 8192) service.NotifyPhysicalInput(timestamp);
+      if (std::abs(int(event.gaxis.value)) <= 8192) return;
+      [[fallthrough]];
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+    case SDL_EVENT_GAMEPAD_BUTTON_UP:
+      kind = EventKind::kPhysical;
       break;
     case SDL_EVENT_WINDOW_FOCUS_LOST:
     case SDL_EVENT_WINDOW_HIDDEN:
     case SDL_EVENT_WINDOW_MINIMIZED:
+      id = event.window.windowID;
+      [[fallthrough]];
+    case SDL_EVENT_QUIT:
     case SDL_EVENT_WILL_ENTER_BACKGROUND:
     case SDL_EVENT_DID_ENTER_BACKGROUND:
     case SDL_EVENT_TERMINATING:
-    case SDL_EVENT_QUIT:
-      service.SetFocused(false, timestamp);
-      gta4::input::FlushContextTouchSettings();
+      kind = EventKind::kFocusLost;
       break;
     case SDL_EVENT_WINDOW_FOCUS_GAINED:
+      id = event.window.windowID;
+      [[fallthrough]];
     case SDL_EVENT_DID_ENTER_FOREGROUND:
-      RefreshSDLGeometry(timestamp);
-      sdl_device_inventory.Refresh(timestamp, true);
-      service.SetFocused((SDL_GetWindowFlags(sdl_window) & SDL_WINDOW_INPUT_FOCUS) != 0, timestamp);
+      kind = EventKind::kFocusGained;
+      break;
+    case SDL_EVENT_WINDOW_RESIZED:
+    case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+    case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
+    case SDL_EVENT_WINDOW_SAFE_AREA_CHANGED:
+    case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
+      id = event.window.windowID;
+      kind = EventKind::kGeometry;
       break;
     case SDL_EVENT_KEYBOARD_ADDED:
     case SDL_EVENT_KEYBOARD_REMOVED:
@@ -286,64 +304,45 @@ static void ProcessSDLEvent(const SDL_Event& event) {
     case SDL_EVENT_MOUSE_REMOVED:
     case SDL_EVENT_GAMEPAD_ADDED:
     case SDL_EVENT_GAMEPAD_REMOVED:
-      break;
-    case SDL_EVENT_WINDOW_RESIZED:
-    case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
-    case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
-    case SDL_EVENT_WINDOW_SAFE_AREA_CHANGED:
-    case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
-      service.CancelAll(timestamp);
-      RefreshSDLGeometry(timestamp);
-      break;
-  }
-#else
-  (void)event;
-#endif
-}
-
-void OnSDLEvent(const SDL_Event& event) {
-#if !REX_PLATFORM_CONSOLE
-  // SDL watches can run on platform input threads. Window queries and touch
-  // device classification are deferred to the main event-pumping thread.
-  const bool move = event.type == SDL_EVENT_FINGER_MOTION ||
-                    event.type == SDL_EVENT_MOUSE_MOTION;
-  const bool relevant = (event.type >= SDL_EVENT_WINDOW_FIRST && event.type <= SDL_EVENT_WINDOW_LAST) ||
-      event.type == SDL_EVENT_FINGER_DOWN || event.type == SDL_EVENT_FINGER_UP ||
-      event.type == SDL_EVENT_FINGER_CANCELED || move ||
-      event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP ||
-      event.type == SDL_EVENT_KEYBOARD_ADDED || event.type == SDL_EVENT_KEYBOARD_REMOVED ||
-      event.type == SDL_EVENT_MOUSE_ADDED || event.type == SDL_EVENT_MOUSE_REMOVED ||
-      event.type == SDL_EVENT_GAMEPAD_ADDED || event.type == SDL_EVENT_GAMEPAD_REMOVED ||
-      event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP ||
-      event.type == SDL_EVENT_MOUSE_WHEEL || event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN ||
-      event.type == SDL_EVENT_GAMEPAD_BUTTON_UP || event.type == SDL_EVENT_GAMEPAD_AXIS_MOTION ||
-      event.type == SDL_EVENT_WILL_ENTER_BACKGROUND || event.type == SDL_EVENT_DID_ENTER_BACKGROUND ||
-      event.type == SDL_EVENT_DID_ENTER_FOREGROUND || event.type == SDL_EVENT_TERMINATING ||
-      event.type == SDL_EVENT_QUIT;
-  if (!relevant) return;
-  if (event.type == SDL_EVENT_KEYBOARD_ADDED || event.type == SDL_EVENT_KEYBOARD_REMOVED ||
-      event.type == SDL_EVENT_MOUSE_ADDED || event.type == SDL_EVENT_MOUSE_REMOVED ||
-      event.type == SDL_EVENT_GAMEPAD_ADDED || event.type == SDL_EVENT_GAMEPAD_REMOVED)
-    sdl_device_inventory.MarkDirty();
-  if (event.type == SDL_EVENT_WILL_ENTER_BACKGROUND ||
-      event.type == SDL_EVENT_DID_ENTER_BACKGROUND || event.type == SDL_EVENT_TERMINATING) {
-    rex::input::GetAbsolutePointerService().SetFocused(false, event.common.timestamp);
-    gta4::input::FlushContextTouchSettings();
-  }
-  std::lock_guard lock(event_mutex);
-  if (move && pending_events.size() >= rex::input::AbsolutePointerService::kDefaultMaxQueuedMoves) {
-    const auto old_move = std::find_if(pending_events.begin(), pending_events.end(), [](const auto& queued) {
-      return queued.type == SDL_EVENT_FINGER_MOTION || queued.type == SDL_EVENT_MOUSE_MOTION;
-    });
-    if (old_move != pending_events.end()) {
-      pending_touch_history_lost |= old_move->type == SDL_EVENT_FINGER_MOTION;
-      pending_events.erase(old_move);
-    } else {
-      pending_touch_history_lost |= event.type == SDL_EVENT_FINGER_MOTION;
+      sdl_device_inventory.MarkDirty();
       return;
-    }
+    default:
+      return;
   }
-  pending_events.push_back(event);
+
+  std::lock_guard lock(event_mutex);
+  if (!attached_window_id || (id && id != attached_window_id)) return;
+  const auto timestamp = rex::input::sdl::PointerEventTimestamp(event.common.timestamp);
+  if (event.type == SDL_EVENT_WILL_ENTER_BACKGROUND ||
+      event.type == SDL_EVENT_DID_ENTER_BACKGROUND || event.type == SDL_EVENT_TERMINATING)
+    rex::input::GetAbsolutePointerService().SetSuspended(true, timestamp);
+  else if (event.type == SDL_EVENT_DID_ENTER_FOREGROUND)
+    rex::input::GetAbsolutePointerService().SetSuspended(false, timestamp);
+
+  PendingEvent next{.kind = kind, .timestamp = timestamp};
+  if (kind == EventKind::kTouch) next.finger = event.tfinger;
+  if (kind != EventKind::kTouch && !pending_events.empty() && pending_events.back().kind == kind) {
+    pending_events.back() = next;
+    return;
+  }
+  if (pending_events.size() == rex::input::AbsolutePointerService::kMaxQueuedEvents) {
+    // A gap can hide a reversal or a release. Only the latest focus state and
+    // a geometry refresh survive this prefix. Later fresh Downs are usable.
+    bool have_focus = false, have_geometry = false;
+    std::deque<PendingEvent> retained;
+    for (auto it = pending_events.rbegin(); it != pending_events.rend(); ++it) {
+      if (it->kind == EventKind::kGeometry && !have_geometry) {
+        retained.push_front(*it);
+        have_geometry = true;
+      } else if ((it->kind == EventKind::kFocusLost || it->kind == EventKind::kFocusGained) && !have_focus) {
+        retained.push_front(*it);
+        have_focus = true;
+      }
+    }
+    pending_events.swap(retained);
+    pending_touch_history_lost = true;
+  }
+  pending_events.push_back(next);
 #else
   (void)event;
 #endif
@@ -351,7 +350,7 @@ void OnSDLEvent(const SDL_Event& event) {
 
 void PumpSDLEvents() {
 #if !REX_PLATFORM_CONSOLE
-  std::deque<SDL_Event> events;
+  std::deque<PendingEvent> events;
   bool history_lost = false;
   {
     std::lock_guard lock(event_mutex);
@@ -359,15 +358,42 @@ void PumpSDLEvents() {
     history_lost = pending_touch_history_lost;
     pending_touch_history_lost = false;
   }
-  if (history_lost) rex::input::GetAbsolutePointerService().CancelAll(Timestamp());
-  if (sdl_window) sdl_device_inventory.Refresh(SDL_GetTicksNS());
+  if (!sdl_window) return;
+  auto& service = rex::input::GetAbsolutePointerService();
+  if (history_lost) service.CancelAll(events.front().timestamp);
+  sdl_device_inventory.Refresh(rex::input::PointerMonotonicNanoseconds());
   for (const auto& event : events) {
-    // Reject the whole damaged touch batch. A retained Down with a missing
-    // reversal would otherwise create a plausible but unintended gesture.
-    if (history_lost && (event.type == SDL_EVENT_FINGER_DOWN ||
-        event.type == SDL_EVENT_FINGER_MOTION || event.type == SDL_EVENT_FINGER_UP ||
-        event.type == SDL_EVENT_FINGER_CANCELED)) continue;
-    ProcessSDLEvent(event);
+    switch (event.kind) {
+      case EventKind::kTouch: {
+        const auto& finger = event.finger;
+        if (pixel_width <= 0 || pixel_height <= 0 ||
+            (finger.type != SDL_EVENT_FINGER_CANCELED &&
+             SDL_GetTouchDeviceType(finger.touchID) != SDL_TOUCH_DEVICE_DIRECT)) break;
+        using Phase = rex::input::AbsolutePointerPhase;
+        const auto phase = finger.type == SDL_EVENT_FINGER_DOWN ? Phase::kDown :
+            finger.type == SDL_EVENT_FINGER_MOTION ? Phase::kMove :
+            finger.type == SDL_EVENT_FINGER_UP ? Phase::kUp : Phase::kCancel;
+        service.SubmitPointer(finger.touchID, finger.fingerID, phase, finger.x * pixel_width,
+                              finger.y * pixel_height, finger.pressure, event.timestamp);
+        break;
+      }
+      case EventKind::kPhysical:
+        service.NotifyPhysicalInput(event.timestamp);
+        break;
+      case EventKind::kFocusLost:
+        service.SetFocused(false, event.timestamp);
+        break;
+      case EventKind::kFocusGained:
+        RefreshSDLGeometry(event.timestamp);
+        sdl_device_inventory.Refresh(event.timestamp, true);
+        service.SetFocused((SDL_GetWindowFlags(sdl_window) & SDL_WINDOW_INPUT_FOCUS) != 0,
+                           event.timestamp);
+        break;
+      case EventKind::kGeometry:
+        service.CancelAll(event.timestamp);
+        RefreshSDLGeometry(event.timestamp);
+        break;
+    }
   }
 #endif
 }
@@ -375,7 +401,7 @@ void PumpSDLEvents() {
 void PumpSwitch() {
 #if REX_PLATFORM_NX
   if (!switch_initialized) return;
-  const uint64_t timestamp = Timestamp();
+  const uint64_t timestamp = rex::input::PointerMonotonicNanoseconds();
   auto& service = rex::input::GetAbsolutePointerService();
   const auto mode = appletGetOperationMode();
   const bool focused = appletGetFocusState() == AppletFocusState_InFocus &&
@@ -387,7 +413,6 @@ void PumpSwitch() {
     switch_wait_for_release = true;
     switch_focused = focused;
     last_operation_mode = mode;
-    gta4::input::FlushContextTouchSettings();
   }
   int window_width = 0, window_height = 0;
   UpdateSwitchWindow(appletGetFocusState() == AppletFocusState_InFocus, window_width, window_height);

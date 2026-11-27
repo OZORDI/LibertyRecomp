@@ -86,6 +86,53 @@ void OverflowCancelsIncompleteHistory() {
   service.CancelAll(kReverseNs); Drain(service);
   std::cout << "PASS motion-history saturation cancels all incomplete contacts and requires a fresh down\n";
 }
+void LifecycleFlood() {
+  AbsolutePointerService service;
+  Prepare(service);
+  auto submit = [&](uint64_t finger, AbsolutePointerPhase phase) {
+    service.SubmitPointer(42, finger, phase, 320, 360, 1, kMoveNs);
+  };
+  submit(1, AbsolutePointerPhase::kDown);
+  auto owned = Drain(service).at(0);
+  submit(1, AbsolutePointerPhase::kUp);  // Still owed to the consumer.
+  for (size_t i = 0; i < AbsolutePointerService::kMaxQueuedEvents; ++i) {
+    submit(2, AbsolutePointerPhase::kDown);
+    submit(2, AbsolutePointerPhase::kUp);
+  }
+  const auto events = Drain(service);
+  assert(events.size() <= AbsolutePointerService::kMaxQueuedEvents);
+  assert(events.front().phase == AbsolutePointerPhase::kCancel);
+  assert(events.front().pointer_id == owned.pointer_id && events.front().generation == owned.generation);
+  submit(1, AbsolutePointerPhase::kMove);
+  assert(Drain(service).empty());
+  submit(1, AbsolutePointerPhase::kDown);
+  assert(Drain(service).at(0).generation > owned.generation);
+  std::cout << "PASS lifecycle-only saturation releases delivered contacts and bounds pending edges\n";
+}
+
+void SuspendDuringPump() {
+  AbsolutePointerService service;
+  Prepare(service);
+  service.SubmitPointer(42, 1, AbsolutePointerPhase::kDown, 320, 360, 1, kBeginNs);
+  Drain(service);
+  // A complete tap is waiting for the guest. It must not activate a menu
+  // item if the app backgrounds and resumes between guest polls.
+  service.SubmitPointer(42, 2, AbsolutePointerPhase::kDown, 320, 360, 1, kBeginNs);
+  service.SubmitPointer(42, 2, AbsolutePointerPhase::kUp, 320, 360, 1, kBeginNs);
+  service.SetSuspended(true, kMoveNs);
+  service.SetFocused(true, kBeginNs);
+  const auto cancelled = Drain(service);
+  assert(cancelled.size() == 1 && cancelled.front().phase == AbsolutePointerPhase::kCancel);
+  assert(cancelled.front().timestamp_ns == kMoveNs);
+  assert(!service.TouchControlsVisible(TouchControlsMode::kOn));
+  service.SetSuspended(false, kReverseNs);
+  service.SetFocused(true, kReverseNs);
+  service.SubmitPointer(42, 1, AbsolutePointerPhase::kDown, 320, 360, 1, kBeginNs);
+  assert(Drain(service).empty());
+  service.SubmitPointer(42, 1, AbsolutePointerPhase::kDown, 320, 360, 1, kExpiredNs);
+  assert(Drain(service).at(0).phase == AbsolutePointerPhase::kDown);
+  std::cout << "PASS stale focus and pre-suspension touches cannot restore input after resume\n";
+}
 void LatestPositionCompatibility() {
   AbsolutePointerService service(2);
   Prepare(service);
@@ -117,5 +164,6 @@ void ExpiredRelativeDelta() {
 }
 }
 int main() {
-  TransportedStroke(); OverflowCancelsIncompleteHistory(); LatestPositionCompatibility(); ExpiredRelativeDelta();
+  TransportedStroke(); OverflowCancelsIncompleteHistory(); LifecycleFlood(); SuspendDuringPump();
+  LatestPositionCompatibility(); ExpiredRelativeDelta();
 }
