@@ -63,6 +63,16 @@ int main(){@autoreleasepool{try{
       [draw drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
       [draw endEncoding];capture->queried=true;
       Require(probe.Finish(commands,image,capture,error),error);
+      auto snapshot=probe.Snapshot(device,commands,image,"stage=fixture-output",error);
+      Require(bool(snapshot),error);
+      const auto image_observation=*snapshot;
+      const std::weak_ptr<ModernSkyProbe::ImageCapture> image_lifetime=snapshot;
+      snapshot.reset();
+      Require(!image_lifetime.expired(),"image completion handler lost its capture owner");
+      // A later pass overwrites this same attachment. The sample must retain
+      // the checkpoint's pixels, not read the final texture on the CPU later.
+      auto overwrite=[commands renderCommandEncoderWithDescriptor:pass(true,nil)];
+      [overwrite endEncoding];
       const auto observation=*capture;
       const std::weak_ptr<ModernSkyProbe::Capture> lifetime=capture;
       capture.reset();
@@ -77,6 +87,15 @@ int main(){@autoreleasepool{try{
       Require(stats.black==(mode==1?ModernSkyProbe::kSamples:0),"black sample mismatch");
       Require(stats.invalid_after==(mode==3?ModernSkyProbe::kSamples:0),"invalid output count mismatch");
       Require(stats.invalid_before==(mode==4?ModernSkyProbe::kSamples:0),"invalid input count mismatch");
+      const auto image_stats=ModernSkyProbe::ReadImage(image_observation);
+      Require(image_stats.black==stats.black,"checkpoint black pixels changed after attachment overwrite");
+      Require(image_stats.invalid==stats.invalid_after,"checkpoint nonfinite pixels changed after attachment overwrite");
+      Require(image_stats.upper_black==(mode==1?ModernSkyProbe::kColumns*(ModernSkyProbe::kRows/3):0),
+          "upper-region black sample mismatch");
+      Require(image_stats.upper_invalid==(mode==3?ModernSkyProbe::kColumns*(ModernSkyProbe::kRows/3):0),
+          "upper-region invalid sample mismatch");
+      if(mode!=3)Require(image_stats.top_center[0]==(mode==1?0.0f:mode==2?0.25f:1.0f),
+          "checkpoint representative pixel mismatch");
       ++cases;
       std::printf("PASS samples=%u fixture=%u visible=%llu changed=%u black=%u invalid=%u/%u\n",samples,mode,
           stats.visible_samples,stats.changed,stats.black,stats.invalid_before,stats.invalid_after);

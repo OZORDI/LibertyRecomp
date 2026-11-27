@@ -4,6 +4,7 @@
 #include "../gta4_native/alpha_to_coverage_util.h"
 #include <algorithm>
 #include <optional>
+#include <fmt/format.h>
 #include <rex/logging.h>
 #include <rex/cvar.h>
 
@@ -88,9 +89,9 @@ Renderer::State::Pipeline* Renderer::State::DrawPipeline(const Targets& targets,
     selection.variant_key=MakeShaderOverrideVariantKey(
         selection.vertex_override,selection.pixel_override,selection.pipeline_pair_id);
   }
-  const auto* vs=selection.vertex_override?overrides.Metadata(vertex->second.hash,ShaderStage::kVertex,error):&vertex->second;
+  const auto* vs=selection.vertex_override?overrides->Metadata(vertex->second.hash,ShaderStage::kVertex,error):&vertex->second;
   const ShaderMetadata* ps=nullptr;
-  if(pixel_shader)ps=selection.pixel_override?overrides.Metadata(pixel->second.hash,ShaderStage::kPixel,error):&pixel->second;
+  if(pixel_shader)ps=selection.pixel_override?overrides->Metadata(pixel->second.hash,ShaderStage::kPixel,error):&pixel->second;
   if(!vs || (pixel_shader && !ps)) return nullptr;
   const bool alpha=fixed.alpha_test_enable && fixed.alpha_function!=7;
   const bool coverage=alpha || IsNativeAlphaToMaskRequested(fixed.alpha_to_mask);
@@ -108,7 +109,8 @@ Renderer::State::Pipeline* Renderer::State::DrawPipeline(const Targets& targets,
       (uint32_t(targets.temporal_ui)<<2)|(uint32_t(targets.temporal_jitter)<<3));
   for(uint32_t i=0;i<kRenderTargetCount;++i) {
     add(targets.colors[i]?targets.colors[i]->image.pixelFormat:0);
-    add(targets.colors[i]?fixed.blend_controls[i]:0);
+    // Blend state only matters for attachments the pixel shader can write.
+    add(targets.colors[i] && ps && (ps->color_output_mask&(1u<<i))?fixed.blend_controls[i]:0);
   }
   for(uint32_t stream=0;stream<kVertexStreamCount;++stream) add(up?(stream==0?up_stride:0):streams[stream].stride);
   ++pipeline_lookups;
@@ -126,28 +128,30 @@ Renderer::State::Pipeline* Renderer::State::DrawPipeline(const Targets& targets,
   result.temporal_variant=targets.temporal_motion||targets.temporal_reactive||targets.temporal_ui||targets.temporal_jitter;
   auto& vertex_cache=result.temporal_variant?(selection.vertex_override?temporal_overrides:temporal_stock):(selection.vertex_override?overrides:stock);
   auto& pixel_cache=result.temporal_variant?(selection.pixel_override?temporal_overrides:temporal_stock):(selection.pixel_override?overrides:stock);
-  auto descriptor=[MTLRenderPipelineDescriptor new];
-  descriptor.vertexFunction=vertex_cache.Function(vs->hash,ShaderStage::kVertex,0,false,error);
-  if(!descriptor.vertexFunction) return nullptr;
-  if(ps) {
-    descriptor.fragmentFunction=pixel_cache.Function(ps->hash,ShaderStage::kPixel,specialization,late,error,targets.temporal_ui);
-    if(!descriptor.fragmentFunction) return nullptr;
-  } else if(targets.temporal_motion) {
-    descriptor.fragmentFunction=temporal_scene.DepthMotionFunction();
-    if(!descriptor.fragmentFunction){error="Depth-only temporal motion fragment is absent";return nullptr;}
+  ScenePipelineDescription descriptor;
+  descriptor.vertex_cache=vertex_cache; descriptor.pixel_cache=pixel_cache;
+  descriptor.vertex_hash=vs->hash; descriptor.pixel_hash=ps?ps->hash:0;
+  descriptor.specialization=specialization; descriptor.late=late;
+  descriptor.isolated_ui=targets.temporal_ui;
+  if (!ps && targets.temporal_motion) {
+    descriptor.depth_motion=temporal_scene.DepthMotionFunction();
+    if (!descriptor.depth_motion) {error="Depth-only temporal motion fragment is absent";return nullptr;}
   }
   descriptor.rasterSampleCount=targets.samples;
   descriptor.alphaToCoverageEnabled=NO;
   descriptor.depthAttachmentPixelFormat=targets.depth?targets.depth->image.pixelFormat:MTLPixelFormatInvalid;
   descriptor.stencilAttachmentPixelFormat=descriptor.depthAttachmentPixelFormat;
-  descriptor.label=[NSString stringWithFormat:@"Liberty %016llX/%016llX",vs->hash,ps?ps->hash:0];
+  descriptor.label=fmt::format("Liberty {:016X}/{:016X}",vs->hash,ps?ps->hash:0);
   for(uint32_t i=0;i<kRenderTargetCount;++i) {
     if(!targets.colors[i]) continue;
-    auto attachment=descriptor.colorAttachments[i];
+    auto& attachment=descriptor.colorAttachments[i];
     attachment.pixelFormat=targets.colors[i]->image.pixelFormat;
     const uint32_t write=(ps && (ps->color_output_mask&(1u<<i)))?NativeColorWriteMaskForTarget(fixed.color_write_mask,i):0;
     attachment.writeMask=ColorMask(write);
-    attachment.blendingEnabled=IsNativeBlendControlEnabled(fixed.blend_controls[i]);
+    // A retained attachment the draw cannot write (e.g. a VS-only stencil-mark
+    // draw kept inside the lighting pass) never blends, whatever the guest's
+    // stale blend state for that target says.
+    attachment.blendingEnabled=write && IsNativeBlendControlEnabled(fixed.blend_controls[i]);
     if(!attachment.blendingEnabled) continue;
     const auto blend=DecodeNativeBlendControl(fixed.blend_controls[i]);
     const auto src=BlendFactor(blend.source_color),dst=BlendFactor(blend.destination_color);
@@ -163,31 +167,35 @@ Renderer::State::Pipeline* Renderer::State::DrawPipeline(const Targets& targets,
     descriptor.colorAttachments[4].writeMask=targets.temporal_motion?MTLColorWriteMaskAll:MTLColorWriteMaskNone;
     descriptor.colorAttachments[5].pixelFormat=MTLPixelFormatR8Unorm;
     if(targets.temporal_reactive){
-      auto a=descriptor.colorAttachments[5];a.blendingEnabled=YES;a.rgbBlendOperation=MTLBlendOperationMax;
+      auto& a=descriptor.colorAttachments[5];a.blendingEnabled=YES;a.rgbBlendOperation=MTLBlendOperationMax;
       a.sourceRGBBlendFactor=MTLBlendFactorOne;a.destinationRGBBlendFactor=MTLBlendFactorOne;
     }
   }
   if(targets.temporal_motion){
-    auto a=descriptor.colorAttachments[6];a.pixelFormat=MTLPixelFormatR32Float;
+    auto& a=descriptor.colorAttachments[6];a.pixelFormat=MTLPixelFormatR32Float;
     a.writeMask=MTLColorWriteMaskRed;a.blendingEnabled=NO;
   }
   if(targets.temporal_ui){
-    auto a=descriptor.colorAttachments[6];a.pixelFormat=MTLPixelFormatRGBA16Float;a.writeMask=ColorMask(NativeColorWriteMaskForTarget(fixed.color_write_mask,0)&7u);
+    auto& a=descriptor.colorAttachments[6];a.pixelFormat=MTLPixelFormatRGBA16Float;a.writeMask=ColorMask(NativeColorWriteMaskForTarget(fixed.color_write_mask,0)&7u);
     const auto b=DecodeNativeBlendControl(fixed.blend_controls[0]);
     a.blendingEnabled=YES;a.sourceRGBBlendFactor=MTLBlendFactorOne;
     a.destinationRGBBlendFactor=IsNativeBlendControlEnabled(fixed.blend_controls[0])?BlendFactor(b.destination_color).value_or(MTLBlendFactorZero):MTLBlendFactorZero;
     if(b.source_color==10&&b.destination_color==11&&b.color_operation==0)
       a.destinationRGBBlendFactor=MTLBlendFactorOneMinusSourceAlpha;
-    auto t=descriptor.colorAttachments[7];t.pixelFormat=MTLPixelFormatRGBA16Float;t.writeMask=ColorMask(NativeColorWriteMaskForTarget(fixed.color_write_mask,0)&7u);
+    auto& t=descriptor.colorAttachments[7];t.pixelFormat=MTLPixelFormatRGBA16Float;t.writeMask=ColorMask(NativeColorWriteMaskForTarget(fixed.color_write_mask,0)&7u);
     t.blendingEnabled=YES;t.sourceRGBBlendFactor=MTLBlendFactorZero;t.destinationRGBBlendFactor=MTLBlendFactorSourceColor;
   }
-  auto layout=[MTLVertexDescriptor vertexDescriptor];
+  auto& layout=descriptor.vertexDescriptor;
   for(uint32_t index=0;index<vs->attribute_count;++index) {
     const auto& input=vs->attributes[index];
     auto element=std::find_if(vdecl.elements.begin(),vdecl.elements.end(),[&](const auto& e) {
       return VertexSemanticLocation(e.usage,e.usage_index)==input.semantic_location;
     });
-    auto attribute=layout.attributes[input.index];
+    if (input.index >= layout.attributes.size() ||
+        (element!=vdecl.elements.end() && element->stream>=kVertexStreamCount)) {
+      error="Vertex attribute index or stream is outside the scene layout"; return nullptr;
+    }
+    auto& attribute=layout.attributes[input.index];
     if(element==vdecl.elements.end() || (up && element->stream!=0) ||
         (!up && !streams[element->stream].buffer)) {
       attribute.bufferIndex=30; attribute.format=DefaultVertexFormat(input); attribute.offset=0;
@@ -205,26 +213,10 @@ Renderer::State::Pipeline* Renderer::State::DrawPipeline(const Targets& targets,
     }
     if(attribute.format==MTLVertexFormatInvalid) {error="Unsupported Metal vertex format"; return nullptr;}
   }
-  descriptor.vertexDescriptor=layout;
-  if (rex::cvar::Query<bool>("gta4_metal_async_pipelines")) {
-    auto build = std::make_shared<PipelineBuild>(); result.build = build;
-    // The callback owns its result, never a renderer/map pointer. Eviction and
-    // shutdown can safely outlive an outstanding compiler callback.
-    [context->device newRenderPipelineStateWithDescriptor:descriptor
-        completionHandler:^(id<MTLRenderPipelineState> state, NSError* native_error) {
-      { std::lock_guard lock(build->mutex);
-        build->state = state;
-        if (!state) build->error = ui::metal::MetalError(native_error, "Metal title pipeline creation failed");
-        build->complete = true;
-      }
-      build->wake.notify_all();
-    }];
-  } else {
-    NSError* native_error = nil;
-    result.state = [context->device newRenderPipelineStateWithDescriptor:descriptor error:&native_error];
-    if (!result.state) { error = ui::metal::MetalError(native_error, "Metal title pipeline creation failed"); return nullptr; }
-  }
-  ++pipeline_creations;
+  // No driver work at title submission. The sealed consumer starts every
+  // requested pipeline before waiting for the segment's first program.
+  result.request=std::make_shared<ScenePipeline>(context->device,std::move(descriptor),
+      rex::cvar::Query<bool>("gta4_metal_async_pipelines"),pipeline_metrics);
   if(profile_enabled) REXLOG_INFO("gta4-metal-profile-shader vs={:016X} ps={:016X} variant={:X} selected-vs={} selected-ps={}",
       vs->hash,ps?ps->hash:0,selection.variant_key,vs->name,ps?ps->name:"none");
   if (pipelines.size() >= 4096) {
@@ -236,21 +228,9 @@ Renderer::State::Pipeline* Renderer::State::DrawPipeline(const Targets& targets,
   return pipeline;
 }
 
-bool Renderer::State::CompletePipeline(Pipeline& pipeline, std::string& error) {
-  if (pipeline.state) return true;
-  auto build = pipeline.build;
-  if (!build) { error = "Missing Metal pipeline build"; return false; }
-  {
-    std::unique_lock lock(build->mutex);
-    if (build->complete) ++pipeline_ready;
-    else { ++pipeline_waits; build->wake.wait(lock, [&] { return build->complete; }); }
-    pipeline.state = build->state;
-    if (!pipeline.state) { error = build->error; return false; }
-  }
-  pipeline.build.reset(); return true;
-}
-
-id<MTLDepthStencilState> Renderer::State::DepthState(const FixedState& fixed,bool attachment,std::string& error) {
+std::shared_ptr<SceneDepthState> Renderer::State::DescribeDepthState(
+    const FixedState& fixed,bool attachment,std::string& error) {
+  (void)error;
   Key key{};
   key.words[0]=attachment&&fixed.depth_enable;
   key.words[1]=key.words[0]?fixed.depth_function:7;
@@ -268,24 +248,13 @@ id<MTLDepthStencilState> Renderer::State::DepthState(const FixedState& fixed,boo
     key.words[15]=fixed.two_sided_stencil?fixed.back_stencil_write_mask:fixed.stencil_write_mask;
   }
   if(auto found=depth_states.find(key);found!=depth_states.end()) return found->second;
-  auto descriptor=[MTLDepthStencilDescriptor new];
-  descriptor.depthCompareFunction=MTLCompareFunction(key.words[1]);
-  descriptor.depthWriteEnabled=key.words[2];
-  if(key.words[3]) {
-    for(size_t face=0;face<2;++face) {
-      const size_t begin=4+face*6;
-      auto stencil=[MTLStencilDescriptor new];
-      stencil.stencilCompareFunction=MTLCompareFunction(key.words[begin]);
-      stencil.stencilFailureOperation=MTLStencilOperation(key.words[begin+1]);
-      stencil.depthFailureOperation=MTLStencilOperation(key.words[begin+2]);
-      stencil.depthStencilPassOperation=MTLStencilOperation(key.words[begin+3]);
-      stencil.readMask=key.words[begin+4]; stencil.writeMask=key.words[begin+5];
-      if(face==0) descriptor.frontFaceStencil=stencil; else descriptor.backFaceStencil=stencil;
-    }
-  }
-  auto state=[context->device newDepthStencilStateWithDescriptor:descriptor];
-  if(!state) {error="Metal depth/stencil state creation failed"; return nil;}
+  auto state=std::make_shared<SceneDepthState>(context->device,key.words,pipeline_metrics);
   if(depth_states.size()>=1024) depth_states.erase(depth_states.begin());
   depth_states.emplace(key,state); return state;
+}
+id<MTLDepthStencilState> Renderer::State::DepthState(
+    const FixedState& fixed,bool attachment,std::string& error) {
+  const auto request=DescribeDepthState(fixed,attachment,error);
+  return request?request->Resolve(error):nil;
 }
 }  // namespace rex::graphics::gta4_metal

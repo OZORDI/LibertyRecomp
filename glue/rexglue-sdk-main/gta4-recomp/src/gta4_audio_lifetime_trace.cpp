@@ -14,6 +14,23 @@
 #include <rex/thread.h>
 
 #include "gta4_init.h"
+#include "gta4_scene_resources.h"
+
+namespace gta4::scene_resources {
+uint32_t PhysicalMapping(uint32_t address, uint32_t size) {
+  auto* kernel = REX_KERNEL_STATE();
+  auto* memory = kernel ? kernel->memory() : nullptr;
+  if (!memory || !address || !size || size - 1 > UINT32_MAX - address) return UINT32_MAX;
+  const uint32_t last = address + size - 1;
+  // Memory::GetPhysicalAddress only accepts kGuestPhysical heaps and delegates
+  // to PhysicalHeap, including its E-segment offset. No guessed alias prefix.
+  if (memory->LookupHeap(address) != memory->LookupHeap(last)) return UINT32_MAX;
+  const uint32_t first_physical = memory->GetPhysicalAddress(address);
+  if (first_physical == UINT32_MAX || size - 1 > UINT32_MAX - first_physical ||
+      memory->GetPhysicalAddress(last) != first_physical + size - 1) return UINT32_MAX;
+  return first_physical;
+}
+}  // namespace gta4::scene_resources
 
 namespace {
 
@@ -888,6 +905,8 @@ extern "C" void sub_8219A6F8(PPCContext& ctx, uint8_t* base) {
 }
 
 extern "C" void sub_821B3608(PPCContext& ctx, uint8_t* base) {
+  gta4::scene_resources::AllocationCall scene_allocation(ctx.r3.u32, ctx.r3.u32, 0x821B3608,
+      rex::graphics::gta4_native::scene::UsesSceneBackend(), gta4::scene_resources::PhysicalMapping);
   // Disabled diagnostics must not scan records or read guest snapshots.
   // The source-publication lock above, when present, remains unconditional.
   if (!IsAudioLifetimeTraceLoggingEnabled()) {
@@ -903,6 +922,8 @@ extern "C" void sub_821B3608(PPCContext& ctx, uint8_t* base) {
 }
 
 extern "C" void sub_821B3510(PPCContext& ctx, uint8_t* base) {
+  gta4::scene_resources::AllocationCall scene_allocation(ctx.r3.u32, ctx.r3.u32, 0x821B3510,
+      rex::graphics::gta4_native::scene::UsesSceneBackend(), gta4::scene_resources::PhysicalMapping);
   // Disabled diagnostics must not scan records or read guest snapshots.
   // The source-publication lock above, when present, remains unconditional.
   if (!IsAudioLifetimeTraceLoggingEnabled()) {
@@ -916,6 +937,8 @@ extern "C" void sub_821B3510(PPCContext& ctx, uint8_t* base) {
 }
 
 extern "C" void sub_821B3538(PPCContext& ctx, uint8_t* base) {
+  gta4::scene_resources::AllocationCall scene_allocation(ctx.r3.u32, ctx.r3.u32, 0x821B3538,
+      rex::graphics::gta4_native::scene::UsesSceneBackend(), gta4::scene_resources::PhysicalMapping);
   // Disabled diagnostics must not scan records or read guest snapshots.
   // The source-publication lock above, when present, remains unconditional.
   if (!IsAudioLifetimeTraceLoggingEnabled()) {
@@ -931,6 +954,10 @@ extern "C" void sub_821B3538(PPCContext& ctx, uint8_t* base) {
 }
 
 extern "C" void sub_8291F2C8(PPCContext& ctx, uint8_t* base) {
+  // The generated size-table branch rounds these requests up to 1476 bytes.
+  // Recording only the requested extent remains conservative on both routes.
+  gta4::scene_resources::AllocationCall scene_allocation(ctx.r3.u32, ctx.r3.u32, 0x8291F2C8,
+      rex::graphics::gta4_native::scene::UsesSceneBackend(), gta4::scene_resources::PhysicalMapping);
   // Disabled diagnostics must not scan records or read guest snapshots.
   // The source-publication lock above, when present, remains unconditional.
   if (!IsAudioLifetimeTraceLoggingEnabled()) {
@@ -946,6 +973,8 @@ extern "C" void sub_8291F2C8(PPCContext& ctx, uint8_t* base) {
 }
 
 extern "C" void sub_821B3700(PPCContext& ctx, uint8_t* base) {
+  gta4::scene_resources::FreeCall scene_retirement(ctx.r3.u32,
+      rex::graphics::gta4_native::scene::UsesSceneBackend(), gta4::scene_resources::PhysicalMapping);
   if (!IsAudioLifetimeTraceLoggingEnabled()) {
     __imp__sub_821B3700(ctx, base);
     return;
@@ -961,6 +990,8 @@ extern "C" void sub_821B3700(PPCContext& ctx, uint8_t* base) {
 }
 
 extern "C" void sub_821B3560(PPCContext& ctx, uint8_t* base) {
+  gta4::scene_resources::FreeCall scene_retirement(ctx.r3.u32,
+      rex::graphics::gta4_native::scene::UsesSceneBackend(), gta4::scene_resources::PhysicalMapping);
   if (!IsAudioLifetimeTraceLoggingEnabled()) {
     __imp__sub_821B3560(ctx, base);
     return;
@@ -975,6 +1006,8 @@ extern "C" void sub_821B3560(PPCContext& ctx, uint8_t* base) {
 }
 
 extern "C" void sub_8291F330(PPCContext& ctx, uint8_t* base) {
+  gta4::scene_resources::FreeCall scene_retirement(ctx.r3.u32,
+      rex::graphics::gta4_native::scene::UsesSceneBackend(), gta4::scene_resources::PhysicalMapping);
   // Disabled diagnostics must not scan records or read guest snapshots.
   // The source-publication lock above, when present, remains unconditional.
   if (!IsAudioLifetimeTraceLoggingEnabled()) {

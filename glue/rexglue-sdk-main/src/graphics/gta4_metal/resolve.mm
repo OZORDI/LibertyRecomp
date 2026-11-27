@@ -1,4 +1,8 @@
+#include "hot_cvars.h"
+#include "scene_native_pass.h"
 #include <rex/cvar.h>
+
+#include <rex/graphics/gta4_native/postfx_resolve.h>
 #include "renderer_state.h"
 #include "../gta4_native/native_msaa_policy.h"
 #include "pass_contracts.h"
@@ -21,7 +25,15 @@ bool Renderer::State::ResolveClears(const gta4_native::ResolveCommand& resolve, 
   if (resolve.parameters_valid) { error = "Resolve clear packing override is unsupported"; return false; }
   std::array<float, 4> color{};
   for (size_t i = 0; i < color.size(); ++i) color[i] = std::bit_cast<float>(resolve.clear_color_bits[i]);
-  const auto guest = memory.Read(resolve.device, kGuestDeviceSize);
+  scene::ViewInput view;
+  if(operation_view)view=*operation_view;
+  else {
+    const auto guest=memory.Read(resolve.device,kGuestDeviceSize);
+    if(!guest.empty()) {
+      for(size_t i=0;i<view.colors.size();++i)view.colors[i]=memory.Surface(GuestWord(guest,12432+i*sizeof(uint32_t)));
+      view.depth=memory.Surface(GuestWord(guest,12448));
+    }
+  }
   const auto clear = [&](SurfaceDescriptor descriptor, bool depth) {
     auto surface = resources.FindSurface(descriptor.handle);
     if (!surface) surface = resources.Surface(descriptor, depth, error);
@@ -33,13 +45,13 @@ bool Renderer::State::ResolveClears(const gta4_native::ResolveCommand& resolve, 
   };
   if (resolve.flags & 0x100u) {
     const uint32_t index = resolve.flags & 7u;
-    const auto descriptor = !guest.empty() && index < kRenderTargetCount
-        ? memory.Surface(GuestWord(guest, 12432 + index * sizeof(uint32_t))) : resolve.source;
+    const auto descriptor = index < view.colors.size() && view.colors[index].handle
+        ? view.colors[index] : resolve.source;
     if (!clear(descriptor, false)) return false;
   }
   if (resolve.flags & 0x200u) {
-    if (guest.empty()) { error = "Resolve depth clear lacks a device snapshot"; return false; }
-    if (!clear(memory.Surface(GuestWord(guest, 12448)), true)) return false;
+    if (!view.depth.handle) { error = "Resolve depth clear lacks its captured output"; return false; }
+    if (!clear(view.depth, true)) return false;
   }
   return true;
 }
@@ -55,10 +67,31 @@ bool Renderer::State::Resolve(const gta4_native::ResolveCommand& request, std::s
   }
   if (!Begin(error)) return false;
   diagnostic_point="resolve.source";
-  auto source = resources.FindSurface(resolve.source.handle);
-  if (!source) source = resources.Surface(resolve.source, depth, error);
-  if (!depth) {
-    if (auto owner = resources.FindColorResolveSource(resolve.source)) source = std::move(owner);
+  const bool postfx_source=resolve.content_mapping==ResolveContentMapping::kPostFxDownsample2x2;
+  if (resolve.content_mapping!=ResolveContentMapping::kBoundSurface && !postfx_source) {
+    error="Unknown explicit resolve content mapping";return false;
+  }
+  std::shared_ptr<SurfaceResource> source;
+  if (postfx_source) {
+    if (depth || !IsPostFxDownsampleView(resolve.content_source,resolve.source)) {
+      error="Invalid scene postfx reduction relationship";return false;
+    }
+    source=resources.FindSurface(resolve.content_source.handle);
+    if (!source || source->depth || source->descriptor.width!=resolve.content_source.width ||
+        source->descriptor.height!=resolve.content_source.height ||
+        source->descriptor.format!=resolve.content_source.format ||
+        source->descriptor.sample_type!=resolve.content_source.sample_type ||
+        source->image.sampleCount!=1 || !source->initialized ||
+        !(source->content_mask&kContentColor) || source->content_serial<=frame_first_content_serial) {
+      error="Explicit postfx input has no matching current-frame producer";return false;
+    }
+  } else {
+    if (resolve.content_source.handle) {error="Resolve content source has no mapping";return false;}
+    source=resources.FindSurface(resolve.source.handle);
+    if (!source) source=resources.Surface(resolve.source,depth,error);
+    if (!depth) {
+      if (auto owner=resources.FindColorResolveSource(resolve.source)) source=std::move(owner);
+    }
   }
   // A pending clear already has its logical write version. Select the latest
   // producer first, then materialize only the image this resolve will read.
@@ -129,8 +162,15 @@ bool Renderer::State::Resolve(const gta4_native::ResolveCommand& request, std::s
   if (!copy_w || !copy_h) { error = "Empty resolve extent"; return false; }
   requested.right = requested.left + int32_t(copy_w);
   requested.bottom = requested.top + int32_t(copy_h);
-  const auto src_rect = ScaleRectangle(requested, desc.width, desc.height,
-      uint32_t(source->image.width), uint32_t(source->image.height));
+  // Integer-divided postfx views cover exactly two source texels per axis.
+  // Do not stretch an excluded odd trailing row/column over the entire output.
+  const auto content_rectangle=postfx_source
+      ? ResolveRectangle{requested.left*2,requested.top*2,requested.right*2,requested.bottom*2}
+      : requested;
+  const auto src_rect=ScaleRectangle(content_rectangle,
+      postfx_source?resolve.content_source.width:desc.width,
+      postfx_source?resolve.content_source.height:desc.height,
+      uint32_t(source->image.width),uint32_t(source->image.height));
   const auto dst_rect = ScaleRectangle({dx, dy, dx + int32_t(copy_w), dy + int32_t(copy_h)},
       logical_w, logical_h, target_w, target_h);
   const bool full = dst_rect.full(target_w, target_h);
@@ -168,6 +208,9 @@ bool Renderer::State::Resolve(const gta4_native::ResolveCommand& request, std::s
   reuse.conversion = std::bit_cast<std::array<uint32_t, 16>>(constants);
   reuse.image_extents = {uint32_t(source->image.width), uint32_t(source->image.height), target_w, target_h};
   if (!depth && existing && destination->last_color_resolve.Matches(reuse, destination->content_serial)) {
+    // Identical pixels still receive a new logical publication version. An
+    // earlier queued reference must consume its old version before that change.
+    if (scene_renderer.ReferencesTexture(target) && !scene_renderer.Boundary(scene::Boundary::kAlias,error)) return false;
     // Equivalent contents do not remove the guest's clear or publication effects.
     destination->content_serial = ++content_serial;
     destination->subresource_writes[subresource] = destination->content_serial;
@@ -200,17 +243,20 @@ bool Renderer::State::Resolve(const gta4_native::ResolveCommand& request, std::s
       pass.colorAttachments[0].storeAction = MTLStoreActionStore;
       pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
     }
-    auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
-    if (!encoder) { error = "Resolve destination initialization failed"; return false; }
-    [encoder endEncoding];
+    NativeRenderPass work(pass,SceneWorkKind::kResolve);
+    if (!work.Submit(commands,error)) return false;
   }
   bool exchanged=false;
   if(direct&&!depth&&full&&src_rect.full(uint32_t(source->image.width),uint32_t(source->image.height))&&
       (resolve.flags&0x100u)&&!resolve.parameters_valid&&level==0&&slice==0&&
-      resolve.source.handle==source->descriptor.handle&&rex::cvar::Query<bool>("gta4_metal_exchange_resolve_clear")){
-    const auto device_bytes=memory.Read(resolve.device,kGuestDeviceSize);
+      resolve.source.handle==source->descriptor.handle&&g_hot_cvars.exchange_resolve_clear.load(std::memory_order_relaxed)){
     const uint32_t slot=resolve.flags&7u;
-    const uint32_t clear_handle=!device_bytes.empty()&&slot<kRenderTargetCount?GuestWord(device_bytes,12432+slot*sizeof(uint32_t)):resolve.source.handle;
+    uint32_t clear_handle=resolve.source.handle;
+    if(operation_view && slot<operation_view->colors.size())clear_handle=operation_view->colors[slot].handle;
+    else if(!operation_view) {
+      const auto guest=memory.Read(resolve.device,kGuestDeviceSize);
+      if(!guest.empty()&&slot<kRenderTargetCount)clear_handle=GuestWord(guest,12432+slot*sizeof(uint32_t));
+    }
     if(clear_handle==source->descriptor.handle){
       exchanged=resources.ExchangeResolveImages(source,destination);
       if(exchanged){
@@ -224,18 +270,20 @@ bool Renderer::State::Resolve(const gta4_native::ResolveCommand& request, std::s
   if(exchanged){
     // The exact produced image has changed ownership, not contents.
   }else if (direct) {
-    auto blit = [commands blitCommandEncoder];
-    if (!blit) { error = "Resolve copy encoder creation failed"; return false; }
-    blit.label = @"Liberty exact resolve copy";
-    [blit copyFromTexture:source->image sourceSlice:0 sourceLevel:0
-        sourceOrigin:MTLOriginMake(src_rect.x, src_rect.y, 0)
-        sourceSize:MTLSizeMake(src_rect.width, src_rect.height, 1) toTexture:target
-        destinationSlice:volume ? 0 : slice destinationLevel:level
-        destinationOrigin:MTLOriginMake(dst_rect.x, dst_rect.y, volume ? slice : 0)];
-    [blit endEncoding];
+    NativeBlitPass work(SceneWorkKind::kResolve);
+    work.label = @"Liberty exact resolve copy";
+    work.CopyTexture(source->image,0,0,MTLOriginMake(src_rect.x, src_rect.y, 0),MTLSizeMake(src_rect.width, src_rect.height, 1),target,volume ? 0 : slice,level,MTLOriginMake(dst_rect.x, dst_rect.y, volume ? slice : 0));
+    if (!work.Submit(commands,error)) return false;
   } else {
     const bool multisampled = source->image.sampleCount > 1;
-    const char* name = depth ? (multisampled ? "liberty_copy_depth_stencil_msaa" : "liberty_copy_depth_stencil") :
+    const bool exact_postfx=postfx_source && !multisampled &&
+        src_rect.width==uint64_t(dst_rect.width)*2 && src_rect.height==uint64_t(dst_rect.height)*2;
+    const bool average_4x = !depth && !postfx_source && !scaled && source->image.sampleCount == 4 &&
+        mapping.content_samples == xenos::MsaaSamples::k4X && mapping.requested_samples == xenos::MsaaSamples::k4X &&
+        gta4_native::IsResolveAllSamples(mapping.sample_select, xenos::MsaaSamples::k4X);
+    const char* name=postfx_source ? (exact_postfx ? "liberty_postfx_downsample_2x2" : "liberty_postfx_downsample_scaled") :
+        depth ? (multisampled ? "liberty_copy_depth_stencil_msaa" : "liberty_copy_depth_stencil") :
+        average_4x ? "liberty_resolve_average_4x" :
         multisampled ? "liberty_resolve_convert_msaa_ps" : "liberty_resolve_convert_ps";
     auto pipeline = Utility(name, depth ? MTLPixelFormatInvalid : target.pixelFormat,
         depth ? target.pixelFormat : MTLPixelFormatInvalid, 1, error);
@@ -264,18 +312,51 @@ bool Renderer::State::Resolve(const gta4_native::ResolveCommand& request, std::s
       pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
       pass.colorAttachments[0].storeAction = MTLStoreActionStore;
     }
-    auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
-    if (!encoder) { error = "Resolve conversion encoder creation failed"; return false; }
-    encoder.label = depth ? @"Liberty depth and stencil resolve" : @"Liberty color resolve";
-    [encoder setRenderPipelineState:pipeline]; [encoder setDepthStencilState:depth_state];
-    [encoder setViewport:MTLViewport{0, 0, double(target_w), double(target_h), 0, 1}];
-    [encoder setScissorRect:MTLScissorRect{dst_rect.x, dst_rect.y, dst_rect.width, dst_rect.height}];
-    [encoder setFragmentTexture:source->image atIndex:0];
-    if (depth) [encoder setFragmentTexture:stencil_view atIndex:1];
-    [encoder setFragmentSamplerState:fallback_sampler atIndex:0];
-    [encoder setFragmentBytes:&constants length:sizeof(constants) atIndex:0];
-    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-    [encoder endEncoding];
+    NativeRenderPass work(pass,SceneWorkKind::kResolve);
+    work.label=postfx_source ? @"Liberty explicit postfx reduction" :
+        depth ? @"Liberty depth and stencil resolve" : average_4x ? @"Liberty 4x color resolve" : @"Liberty color resolve";
+    work.pipeline = pipeline; work.depth = depth_state;
+    work.viewport = MTLViewport{0, 0, double(target_w), double(target_h), 0, 1};
+    work.scissor = MTLScissorRect{dst_rect.x, dst_rect.y, dst_rect.width, dst_rect.height};
+    work.fragment.TextureAt(source->image,0);
+    if (depth) work.fragment.TextureAt(stencil_view,1);
+    work.fragment.SamplerAt(fallback_sampler,0);
+    work.fragment.BytesAt(&constants,sizeof(constants),0);
+    work.primitive=MTLPrimitiveTypeTriangle;work.first=0;work.count=3;
+    // Hardware in-pass resolve is equivalent to liberty_resolve_average_4x for
+    // an unscaled, unbiased, full-surface average of every host sample into a
+    // same-format single-sample image. Its float16 Inf/NaN clamp (flag 1) is
+    // applied to each sample in tile memory before the resolve (PassStores).
+    const auto samples=xenos::MsaaSamples(SampleType(uint32_t(source->image.sampleCount)));
+    const bool hardware_resolve=multisampled && !depth && !postfx_source && !scaled && !exponent && full &&
+        src_rect.full(uint32_t(source->image.width),uint32_t(source->image.height)) &&
+        source->image.sampleCount==4 && samples==xenos::MsaaSamples::k4X &&
+        mapping.content_samples==samples && mapping.requested_samples==samples &&
+        gta4_native::IsResolveAllSamples(mapping.sample_select,samples) &&
+        source->image.pixelFormat==target.pixelFormat && target.sampleCount==1 && !volume &&
+        (target.usage & MTLTextureUsageRenderTarget) &&
+        source->image.width==target_w && source->image.height==target_h;
+    if (hardware_resolve) {
+      NativeMsaaResolve fold;
+      fold.source=source->image; fold.destination=target; fold.level=level; fold.slice=slice;
+      fold.sanitize=(constants.flags&1u)!=0; fold.library=native_library;
+      // ResolveClears will replace every sample of this exact named surface.
+      // Crops, placement aliases and unknown views may retain live sample data.
+      const auto slot = resolve.flags & 7u;
+      if ((resolve.flags & 0x100u) && !resolve.parameters_valid && operation_view &&
+          slot < operation_view->colors.size()) {
+        const auto& bound = operation_view->colors[slot];
+        const auto& cleared = bound.handle ? bound : resolve.source;
+        const auto rect = resolve.source_rectangle_valid ? resolve.source_rectangle :
+            ResolveRectangle{0, 0, int32_t(cleared.width), int32_t(cleared.height)};
+        fold.source_fully_cleared = cleared.handle == source->descriptor.handle &&
+            rect.left <= 0 && rect.top <= 0 && rect.right >= int32_t(source->descriptor.width) &&
+            rect.bottom >= int32_t(source->descriptor.height);
+      }
+      try { fold.fallback=std::make_shared<const NativeRenderPass>(std::move(work)); }
+      catch (...) { error="MSAA resolve allocation failed"; return false; }
+      if (!fold.Submit(commands,error)) return false;
+    } else if (!work.Submit(commands,error)) return false;
   }
   if (initialize_in_pass) ++resolve_initializations_merged;
   destination->initialized = true;
@@ -286,6 +367,13 @@ bool Renderer::State::Resolve(const gta4_native::ResolveCommand& request, std::s
   if(profile_enabled) resolve_profile.Write(reuse,destination->content_serial,resolve.source.handle,
       resolve.destination_texture,resolve.flags&0x300u,false);
   ++resolves; ++frame_resolves;
+  if (postfx_source) {
+    ++postfx_explicit_resolves;
+    if (postfx_explicit_resolves<=6) REXLOG_INFO(
+        "gta4-postfx-reduction: producer={:08X} writer={} view={:08X} destination={:08X} source={}x{} output={}x{} exponent={}",
+        source->descriptor.handle,source->content_serial,resolve.source.handle,resolve.destination_texture,
+        src_rect.width,src_rect.height,dst_rect.width,dst_rect.height,exponent);
+  }
   FireInspect(target,"resolve-destination",resolve.destination_texture,fire_draw);
   return ResolveClears(resolve, error);
 }

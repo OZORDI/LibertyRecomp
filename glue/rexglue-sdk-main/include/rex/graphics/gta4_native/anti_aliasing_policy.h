@@ -16,12 +16,7 @@ enum class AntiAliasingMode : uint8_t {
   kMsaa4x,
   kSsaa2x,
   kSsaa4x,
-  kSsaa6x,
   kSsaa8x,
-  kSsaa10x,
-  kSsaa12x,
-  kSsaa14x,
-  kSsaa16x,
   kMsaa4xSmaa,  // Four scene samples, then SMAA 1x on the resolved title image.
   kTaa,
   kMetalFxTaa,
@@ -38,6 +33,7 @@ enum class AntiAliasingCompatibility : uint8_t {
   kSpatialAlias,
   kLegacySceneMsaa,
   kLegacySpatialToggle,
+  kLegacySupersampling,  // A removed SSAA factor, mapped to the nearest supported one.
   kFallbackOff,
 };
 
@@ -85,24 +81,18 @@ constexpr std::optional<AntiAliasingMode> ParseAntiAliasingMode(std::string_view
   if (value == "ssaa4x") {
     return AntiAliasingMode::kSsaa4x;
   }
-  if (value == "ssaa6x") {
-    return AntiAliasingMode::kSsaa6x;
-  }
   if (value == "ssaa8x") {
     return AntiAliasingMode::kSsaa8x;
   }
-  if (value == "ssaa10x") {
-    return AntiAliasingMode::kSsaa10x;
-  }
-  if (value == "ssaa12x") {
-    return AntiAliasingMode::kSsaa12x;
-  }
-  if (value == "ssaa14x") {
-    return AntiAliasingMode::kSsaa14x;
-  }
-  if (value == "ssaa16x") {
-    return AntiAliasingMode::kSsaa16x;
-  }
+  return std::nullopt;
+}
+
+// SSAA is offered at 2x, 4x and 8x only. Earlier builds offered every even
+// factor to 16x; those saved values load as the nearest supported factor.
+constexpr std::optional<AntiAliasingMode> LegacySupersamplingMode(std::string_view value) {
+  if (value == "ssaa6x") return AntiAliasingMode::kSsaa4x;
+  if (value == "ssaa10x" || value == "ssaa12x" || value == "ssaa14x" || value == "ssaa16x")
+    return AntiAliasingMode::kSsaa8x;
   return std::nullopt;
 }
 
@@ -126,18 +116,8 @@ constexpr std::string_view AntiAliasingModeName(AntiAliasingMode mode) {
       return "ssaa2x";
     case AntiAliasingMode::kSsaa4x:
       return "ssaa4x";
-    case AntiAliasingMode::kSsaa6x:
-      return "ssaa6x";
     case AntiAliasingMode::kSsaa8x:
       return "ssaa8x";
-    case AntiAliasingMode::kSsaa10x:
-      return "ssaa10x";
-    case AntiAliasingMode::kSsaa12x:
-      return "ssaa12x";
-    case AntiAliasingMode::kSsaa14x:
-      return "ssaa14x";
-    case AntiAliasingMode::kSsaa16x:
-      return "ssaa16x";
   }
   return "off";
 }
@@ -152,7 +132,8 @@ constexpr bool UsesSceneMsaa(AntiAliasingMode mode) {
 }
 
 constexpr bool UsesSceneSupersampling(AntiAliasingMode mode) {
-  return mode >= AntiAliasingMode::kSsaa2x && mode <= AntiAliasingMode::kSsaa16x;
+  return mode == AntiAliasingMode::kSsaa2x || mode == AntiAliasingMode::kSsaa4x ||
+         mode == AntiAliasingMode::kSsaa8x;
 }
 
 constexpr bool UsesSceneTopology(AntiAliasingMode mode) {
@@ -175,18 +156,8 @@ constexpr AntiAliasingRoute GetAntiAliasingRoute(AntiAliasingMode mode) {
       return {.supersampling_pixel_factor = 2u};
     case AntiAliasingMode::kSsaa4x:
       return {.supersampling_pixel_factor = 4u};
-    case AntiAliasingMode::kSsaa6x:
-      return {.supersampling_pixel_factor = 6u};
     case AntiAliasingMode::kSsaa8x:
       return {.supersampling_pixel_factor = 8u};
-    case AntiAliasingMode::kSsaa10x:
-      return {.supersampling_pixel_factor = 10u};
-    case AntiAliasingMode::kSsaa12x:
-      return {.supersampling_pixel_factor = 12u};
-    case AntiAliasingMode::kSsaa14x:
-      return {.supersampling_pixel_factor = 14u};
-    case AntiAliasingMode::kSsaa16x:
-      return {.supersampling_pixel_factor = 16u};
     case AntiAliasingMode::kTaa: return {.temporal_method = 1u};
     case AntiAliasingMode::kMetalFxTaa: return {.temporal_method = 2u};
     case AntiAliasingMode::kOff:
@@ -202,8 +173,8 @@ constexpr bool IsValidAntiAliasingRoute(const AntiAliasingRoute& route) {
   const bool sample_count_valid = route.scene_sample_count == 1u ||
       route.scene_sample_count == 2u || route.scene_sample_count == 4u;
   const bool pixel_factor_valid = route.supersampling_pixel_factor == 1u ||
-      (route.supersampling_pixel_factor >= 2u && route.supersampling_pixel_factor <= 16u &&
-       (route.supersampling_pixel_factor & 1u) == 0u);
+      route.supersampling_pixel_factor == 2u || route.supersampling_pixel_factor == 4u ||
+      route.supersampling_pixel_factor == 8u;
   const bool temporal_valid = route.temporal_method <= 2u && (!route.temporal_method ||
       (!scene_msaa && !scene_ssaa && !route.presentation_fxaa && !route.presentation_smaa));
   return sample_count_valid && pixel_factor_valid && temporal_valid &&
@@ -234,6 +205,9 @@ constexpr ResolvedAntiAliasingConfiguration ResolveAntiAliasingConfiguration(
     bool legacy_spatial_enabled, bool unified_mode_selected = false) {
   if (const auto mode = ParseAntiAliasingMode(configured_mode); mode && UsesTemporalAntiAliasing(*mode))
     return {*mode, AntiAliasingCompatibility::kCanonical, true};
+  if (const auto mode = LegacySupersamplingMode(configured_mode))
+    return {*mode, AntiAliasingCompatibility::kLegacySupersampling,
+            legacy_scene_msaa == "2x" || legacy_scene_msaa == "4x"};
   if (unified_mode_selected) {
     if (const auto canonical = ParseAntiAliasingMode(configured_mode)) {
       return {*canonical, AntiAliasingCompatibility::kCanonical,

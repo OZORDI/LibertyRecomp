@@ -25,6 +25,7 @@
 #include <rex/ui/vulkan/presenter.h>
 
 #include "graphics/gta4_native/temporal/dlss_bootstrap.h"
+#include "graphics/gta4_native/temporal/xess_bootstrap.h"
 
 #if REX_PLATFORM_MAC
 #include "vulkan_moltenvk.h"
@@ -192,6 +193,13 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
       auto state = dlss_extension_states.emplace(name, false).first;
       requested_extensions.try_emplace(name, &state->second);
     }
+  }
+  // XeSS (Windows runtime only) reports nothing when its runtime is absent.
+  const auto xess_requirements = graphics::gta4_native::temporal::QueryXessInstanceRequirements();
+  std::map<std::string, bool> xess_extension_states;
+  for (const auto& name : xess_requirements.extensions) {
+    auto state = xess_extension_states.emplace(name, false).first;
+    requested_extensions.try_emplace(name, &state->second);
   }
 
   std::vector<const char*> enabled_extensions;
@@ -441,7 +449,7 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
       }
       if (!found) {
         enabled = false;
-        reason = "Missing required DLSS instance extension: " + name;
+        reason = "Missing required instance extension: " + name;
         break;
       }
     }
@@ -450,6 +458,13 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
                          vulkan_instance->dlss_unavailable_reason_);
   check_dlss_extensions(dlss_fg_requirements, vulkan_instance->dlss_fg_extensions_enabled_,
                          vulkan_instance->dlss_fg_unavailable_reason_);
+  check_dlss_extensions(xess_requirements, vulkan_instance->xess_extensions_enabled_,
+                         vulkan_instance->xess_unavailable_reason_);
+  if (vulkan_instance->xess_extensions_enabled_ &&
+      application_info.apiVersion < xess_requirements.minimum_api_version) {
+    vulkan_instance->xess_extensions_enabled_ = false;
+    vulkan_instance->xess_unavailable_reason_ = "XeSS requires a newer Vulkan instance API version";
+  }
 
   // Load instance functions.
 

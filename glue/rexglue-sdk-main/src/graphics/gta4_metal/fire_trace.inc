@@ -92,16 +92,19 @@ void Renderer::State::FireInspect(id<MTLTexture> image, std::string_view label,
       options:MTLResourceStorageModeShared];
   if (!result) { FireTraceLog("metal-finite-error", metadata + " reason=allocation-failed"); return; }
   EndRender();
-  auto encoder = [commands computeCommandEncoder];
-  if (!encoder) { FireTraceLog("metal-finite-error", metadata + " reason=encoder-failed"); return; }
-  encoder.label = @"Rail diagnostic: locate first nonfinite color";
-  [encoder setComputePipelineState:fire_scan_pipeline];
-  [encoder setTexture:image atIndex:0]; [encoder setBuffer:result offset:0 atIndex:0];
-  [encoder dispatchThreads:MTLSizeMake(32768,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
-  [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
-  [encoder setComputePipelineState:fire_sample_pipeline];
-  [encoder dispatchThreads:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
-  [encoder endEncoding];
+  NativeComputePass scan;
+  scan.label=@"Rail diagnostic: locate first nonfinite color";
+  scan.pipeline=fire_scan_pipeline;scan.inputs.TextureAt(image,0);scan.inputs.BufferAt(result,0,0);
+  scan.grid=MTLSizeMake(32768,1,1);scan.group=MTLSizeMake(256,1,1);
+  // Separate tracked passes preserve the scan-to-sample buffer dependency.
+  // Diagnostic work shares the same publication order as game draws.
+  NativeComputePass sample;
+  sample.label=@"Rail diagnostic: sample first nonfinite color";
+  sample.pipeline=fire_sample_pipeline;sample.inputs.TextureAt(image,0);sample.inputs.BufferAt(result,0,0);
+  sample.grid=sample.group=MTLSizeMake(1,1,1);
+  if (!scan.Submit(commands,scene_failure) || !sample.Submit(commands,scene_failure)) {
+    FireTraceLog("metal-finite-error",metadata+" reason="+scene_failure);return;
+  }
   const auto width = uint32_t(image.width);
   FireTraceLog("metal-finite-queued", metadata);
   [commands addCompletedHandler:^(id<MTLCommandBuffer> completed) {
@@ -175,14 +178,11 @@ void Renderer::State::FireSnapshot(id<MTLTexture> image, std::string_view label,
     auto buffer = [context->device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
     if (!buffer) { FireTraceLog("metal-capture-error", "staging-allocation-failed"); return; }
     EndRender();
-    auto blit = [commands blitCommandEncoder];
-    if (!blit) { FireTraceLog("metal-capture-error", "blit-encoder-failed"); return; }
-    blit.label = @"Rail/HUD diagnostic snapshot";
-    const auto option = !depth ? MTLBlitOptionNone : aspect ? MTLBlitOptionStencilFromDepthStencil : MTLBlitOptionDepthFromDepthStencil;
-    [blit copyFromTexture:image sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(x,y,0)
-        sourceSize:MTLSizeMake(width,height,1) toBuffer:buffer destinationOffset:0
-        destinationBytesPerRow:pitch destinationBytesPerImage:bytes options:option];
-    [blit endEncoding];
+    NativeBlitPass blit(SceneWorkKind::kDiagnostic);
+    blit.label=@"Rail/HUD diagnostic snapshot";
+    const auto option=!depth?MTLBlitOptionNone:aspect?MTLBlitOptionStencilFromDepthStencil:MTLBlitOptionDepthFromDepthStencil;
+    blit.Readback(image,0,0,MTLOriginMake(x,y,0),MTLSizeMake(width,height,1),buffer,0,pitch,bytes,option);
+    if (!blit.Submit(commands,scene_failure)) {FireTraceLog("metal-capture-error",scene_failure);return;}
     fire_bytes += bytes; fire_disk_bytes += bytes; if (per_draw) fire_draw_bytes += bytes;
     const auto capture = fire_capture, draw = fire_draw, snapshot = ++fire_snapshot;
     const std::string path = (std::filesystem::path(config.directory) /
@@ -216,7 +216,7 @@ void Renderer::State::FireTargets(const Targets& targets, std::string_view label
 }
 
 void Renderer::State::FireBeforeDraw(const Targets& targets, const FixedState& fixed,
-    const Pipeline& pipeline, std::span<const uint8_t> guest, uint32_t primitive, uint32_t count, int32_t base_vertex) {
+    const Pipeline& pipeline, const scene::Input& input, uint32_t primitive, uint32_t count, int32_t base_vertex) {
   using namespace gta4_native;
   if (!fire_active) return;
   ++fire_draw;
@@ -224,7 +224,8 @@ void Renderer::State::FireBeforeDraw(const Targets& targets, const FixedState& f
       pipeline.pixel.hash == fire_detail_pixel_shader;
   const auto& c = fire_context;
   const bool hud = pipeline.pixel.name.find("gta_im_") != std::string::npos;
-  if (FireFiniteEnabled()) {
+  const auto guest=input.diagnostic_device;
+  if (FireFiniteEnabled() && !guest.empty()) {
     const auto path = (std::filesystem::path(FireTraceConfig().directory) /
         fmt::format("c{}-d{}-guest-state.bin",fire_capture,fire_draw)).string();
     std::ofstream output(path,std::ios::binary);
@@ -241,7 +242,7 @@ void Renderer::State::FireBeforeDraw(const Targets& targets, const FixedState& f
       fixed.stencil_enable,fixed.stencil_function,fixed.stencil_reference,fixed.stencil_mask,fixed.stencil_write_mask,
       fixed.alpha_test_enable,fixed.alpha_function,fixed.alpha_reference,fixed.alpha_to_mask,fixed.blend_enable,
       fixed.blend_controls[0],fixed.blend_controls[1],fixed.blend_controls[2],fixed.blend_controls[3],FireWords(fixed.viewport_bits),
-      fixed.scissor[0],fixed.scissor[1],fixed.scissor[2],fixed.scissor[3],XXH3_64bits(guest.data()+0x780,0x1000),XXH3_64bits(guest.data()+0x1780,0xE00),GuestWord(guest,0x2780),GuestWord(guest,0x2790)));
+      fixed.scissor[0],fixed.scissor[1],fixed.scissor[2],fixed.scissor[3],XXH3_64bits(input.material.vertex_constants.data(),input.material.vertex_constants.size()),XXH3_64bits(input.material.pixel_constants.data(),input.material.pixel_constants.size()),input.material.vertex_booleans,input.material.pixel_booleans));
   for (size_t i=0;i<targets.colors.size();++i) if (const auto& target=targets.colors[i])
     FireTraceLog("metal-target",fmt::format("capture={} draw={} slot={} handle={:08X} generation={} serial={} guest-info={:08X} format={} initialized={} pending-clear={}",
         fire_capture,fire_draw,i,target->descriptor.handle,target->generation,target->content_serial,target->descriptor.address,uint32_t(target->image.pixelFormat),target->initialized,target->pending_clear.aspects));

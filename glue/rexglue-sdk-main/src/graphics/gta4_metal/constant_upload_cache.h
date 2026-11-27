@@ -6,6 +6,7 @@
 #include <cstring>
 #include <memory>
 #include <span>
+#include <unordered_map>
 #include <vector>
 
 namespace rex::graphics::gta4_metal {
@@ -18,6 +19,7 @@ template<class Upload> class ConstantUploadCache {
       : source_budget_(source_budget) {}
   void Clear() {
     last_source_=nullptr;
+    owners_.clear();
     if (entries_.empty()) return;
     entries_.clear();  // Release upload ownership before frame-slot recycling.
     std::fill(buckets_.begin(), buckets_.end(), kNone);
@@ -54,6 +56,16 @@ template<class Upload> class ConstantUploadCache {
     entries_.push_back({hash, bytes.size(), upload, source_offset, bucket, swapped});
     bucket = entries_.size() - 1;
     return source_offset==kNone?nullptr:sources_.get()+source_offset;
+  }
+  // The caller owns the immutable source during lookup. An expired version
+  // is a miss even if the allocator reused its address for another bank.
+  const Upload* FindOwner(const void* owner) const {
+    const auto found = owners_.find(owner);
+    return found == owners_.end() || found->second.owner.expired() ? nullptr : &found->second.upload;
+  }
+  void RememberOwner(std::shared_ptr<const void> owner, const Upload& upload) {
+    const void* key = owner.get();
+    if (key) owners_.insert_or_assign(key, Owned{owner, upload});
   }
   const uint8_t* source_of_last_hit() const {return last_source_;}
   size_t size() const { return entries_.size(); }
@@ -98,6 +110,8 @@ template<class Upload> class ConstantUploadCache {
       bucket = i;
     }
   }
+  struct Owned { std::weak_ptr<const void> owner; Upload upload; };
+  std::unordered_map<const void*, Owned> owners_;
   std::vector<Entry> entries_;
   std::vector<size_t> buckets_;
   std::unique_ptr<uint8_t[]> sources_;

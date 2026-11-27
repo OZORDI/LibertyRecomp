@@ -261,7 +261,7 @@ extern "C" void sub_82333800(PPCContext& ctx, uint8_t* base) {
 }
 
 extern "C" void sub_82369F08(PPCContext& ctx, uint8_t* base) {
-  if (!FadeTraceEnabled()) { __imp__sub_82369F08(ctx, base); return; }
+  if (!FadeTraceEnabled()) { scene_procedures::Execute<0x82369F08>(ctx, base); return; }
   const uint32_t color = ctx.r3.u32, caller = uint32_t(ctx.lr);
   if (g_fade_builder_kind == 2) ObserveScreenFadeColor(base, color);
   ScopedPhoneTrace scope(PhoneTraceScope::kScreenColorDraw, base, color, caller);
@@ -272,7 +272,7 @@ extern "C" void sub_82369F08(PPCContext& ctx, uint8_t* base) {
       color, color >> 24, caller == 0x8233C3DC, g_fade_builder_object,
       g_fade_executing_dc, g_fade_executing_origin.object != 0, g_fade_executing_origin.object,
       g_fade_executing_origin.run, g_fade_executing_origin.event, g_fade_executing_origin.creator, g_fade_executing_origin.kind));
-  __imp__sub_82369F08(ctx, base);
+  scene_procedures::Execute<0x82369F08>(ctx, base);
 }
 
 // The main screen fade is separate from the viewport-effect fade. Generated .9

@@ -37,6 +37,7 @@ class ModernShaderDiagnostics {
   void BeginFrame(bool enabled, ModernShaderSettings settings, const char* backend);
   bool enabled() const { return enabled_; }
   uint64_t frame() const { return frame_; }
+  bool ProbeFrame() const { return enabled_ && frame_ == window_start_; }
   bool Failure(std::string_view point, uint64_t command, uint32_t type, uint32_t phase,
                uint64_t vertex, uint64_t pixel, std::string_view reason);
   bool Sky(uint64_t vertex, uint64_t pixel, uint32_t samples, uint64_t variant, uint32_t target);

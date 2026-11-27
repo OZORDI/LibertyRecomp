@@ -1,3 +1,4 @@
+#include "scene_native_pass.h"
 #include "renderer_state.h"
 #include <rex/graphics/pipeline/texture/util.h>
 #include <rex/graphics/pipeline/texture/conversion.h>
@@ -116,18 +117,12 @@ bool Renderer::State::Readback(const gta4_native::TextureLockCommand& lock,
     if (!readback_buffer) { error = "Readback buffer allocation failed"; return false; }
     readback_buffer.label = @"Liberty synchronous texture readback";
   }
-  auto encoder = [commands blitCommandEncoder];
-  if (!encoder) { error = "Texture readback encoder creation failed"; return false; }
-  encoder.label = @"Liberty texture lock readback";
-  [encoder copyFromTexture:source sourceSlice:source_slice sourceLevel:source_level
-      sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(width, height, 1)
-      toBuffer:readback_buffer destinationOffset:0 destinationBytesPerRow:row_pitch destinationBytesPerImage:color_size
-      options:depth ? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionNone];
-  if (depth) [encoder copyFromTexture:source sourceSlice:source_slice sourceLevel:source_level
-      sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(width, height, 1)
-      toBuffer:readback_buffer destinationOffset:color_size destinationBytesPerRow:stencil_pitch
-      destinationBytesPerImage:stencil_pitch * height options:MTLBlitOptionStencilFromDepthStencil];
-  [encoder endEncoding];
+  NativeBlitPass work(SceneWorkKind::kReadback);
+  work.label = @"Liberty texture lock readback";
+  work.Readback(source,source_slice,source_level,MTLOriginMake(0, 0, 0),MTLSizeMake(width, height, 1),readback_buffer,0,row_pitch,color_size
+     ,depth ? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionNone);
+  if (depth) work.Readback(source,source_slice,source_level,MTLOriginMake(0, 0, 0),MTLSizeMake(width, height, 1),readback_buffer,color_size,stencil_pitch,stencil_pitch * height,MTLBlitOptionStencilFromDepthStencil);
+  if (!work.Submit(commands,error)) return false;
   if (!Flush(true, error)) return false;
   const auto* bytes = static_cast<const uint8_t*>(readback_buffer.contents);
   for (uint32_t y = 0; y < height; ++y) for (uint32_t x = 0; x < width; ++x) {

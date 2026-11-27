@@ -38,6 +38,7 @@ struct TextureResource {
   TextureInfo info{};
   uint64_t generation = 0;
   uint64_t use_serial = 0;
+  uint64_t last_use_ns = 0;
   // Valid only while this generation belongs to ResourceStore's named cache.
   std::list<uint32_t>::iterator recency;
   bool gpu_produced = false;
@@ -90,6 +91,9 @@ class ResourceStore {
   struct PreparationStatistics {
     uint64_t queued, ready, waited, inline_decodes, staging_allocations, staging_reuses;
     size_t pending_bytes, staging_bytes;
+    uint64_t staging_slices,stale_jobs,unchanged_writes;
+    size_t published_source_bytes;
+    uint64_t demand_promotions;
   };
   PreparationStatistics preparation_statistics() const;
   std::shared_ptr<SurfaceResource> Surface(const gta4_native::SurfaceDescriptor& descriptor,
@@ -106,7 +110,7 @@ class ResourceStore {
                       const xenos::xe_gpu_texture_fetch_t& fetch, std::string& error);
   id<MTLSamplerState> Sampler(const xenos::xe_gpu_texture_fetch_t& fetch, std::string& error,
                                const TextureResource* texture = nullptr);
-  void BeginFrame();
+  void BeginFrame(uint64_t now_ns = 0);
   const MaterialBinding* FindMaterialBinding(uint32_t handle,const xenos::xe_gpu_texture_fetch_t& fetch);
   const MaterialBinding* RememberMaterialBinding(uint32_t handle,const xenos::xe_gpu_texture_fetch_t& fetch,
       const std::shared_ptr<TextureResource>& resource,id<MTLTexture> image,id<MTLSamplerState> sampler);
@@ -132,7 +136,12 @@ class ResourceStore {
   void PublishWrite(uint32_t handle);
   bool RegisterVirtual(const gta4_native::RegisterVirtualResourceCommand& command);
   void RegisterReflection(const gta4_native::RegisterReflectionTargetCommand& command);
+  // Missing allocation evidence requests an exact check at the next use. It
+  // is not proof of a write and must not cancel unrelated prepared bindings,
+  // upload jobs, or GPU-produced aliases merely left bound on the device.
+  void RequireContentValidation(uint32_t handle);
   void Invalidate(uint32_t handle);
+  void InvalidateSceneLifetime(uint32_t handle);
   void Release(uint32_t handle);
   void Clear();
   size_t texture_bytes() const;
@@ -147,6 +156,7 @@ class ResourceStore {
   struct TextureCacheStatistics {
     size_t bytes, budget, entries;
     uint64_t evictions, rejections;
+    uint64_t soft_evictions, maintenance_passes;
   };
   TextureCacheStatistics texture_cache_statistics() const;
   static MTLPixelFormat TextureFormat(xenos::TextureFormat format);

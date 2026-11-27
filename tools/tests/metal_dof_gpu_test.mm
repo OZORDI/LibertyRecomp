@@ -1,4 +1,5 @@
 #include "graphics/gta4_metal/depth_of_field.h"
+#include "graphics/gta4_metal/modern_sky_probe.h"
 #include "ui/metal/context.h"
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -98,9 +99,17 @@ int main(int argc, char **argv) {
           Check(dof.Record(context, commands, scene, nil, depth, mask,
                            in.parameters, error) == nil,
                 "missing half scene must retain stock");
+        ModernSkyProbe probe;
+        std::vector<std::shared_ptr<ModernSkyProbe::ImageCapture>> checkpoints;
         auto result = dof.Record(context, commands, scene, zero ? nil : half,
-                                 depth, mask, in.parameters, error);
+            depth, mask, in.parameters, error,[&](id<MTLTexture> image,uint32_t pass) {
+              Check(pass==checkpoints.size(),"DoF checkpoints out of pass order");
+              auto capture=probe.Snapshot(context->device,commands,image,"fixture="+path.stem().string()+
+                  " pass="+std::to_string(pass),error);
+              Check(bool(capture),error);checkpoints.push_back(std::move(capture));
+            });
         Check(result != nil, error);
+        Check(checkpoints.size()==(zero?1u:4u),"DoF skipped or duplicated a checkpoint");
         const size_t row =
             (size_t(in.width) * 4 * sizeof(float) + 255) & ~size_t(255);
         auto buffer =
@@ -123,6 +132,13 @@ int main(int argc, char **argv) {
         [commands waitUntilCompleted];
         Check(commands.status == MTLCommandBufferStatusCompleted,
               rex::ui::metal::MetalError(commands.error, "GPU execution"));
+        for(size_t pass=0;pass<checkpoints.size();++pass) {
+          const auto stats=ModernSkyProbe::ReadImage(*checkpoints[pass]);
+          Check(stats.invalid==0,"nonfinite DoF checkpoint");
+          if(path.stem()=="black-half-scene")
+            Check(stats.black==(pass?ModernSkyProbe::kSamples:0),
+                "probe failed to localize black half-scene propagation to bokeh");
+        }
         std::ofstream output(std::filesystem::path(argv[3]) /
                                  (path.stem().string() + ".rgba32f"),
                              std::ios::binary);

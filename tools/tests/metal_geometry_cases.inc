@@ -6,15 +6,20 @@ struct GeometryVertex {
   std::array<float, 2> uv;
 };
 
+RegisterVertexDeclarationCommand GeometryFixtureLayout(uint32_t device) {
+  RegisterVertexDeclarationCommand declaration{};
+  declaration.device = device; declaration.declaration = 3; declaration.element_count = 3;
+  declaration.elements[0] = {0, uint16_t(offsetof(GeometryVertex, position)), 0x1A23A6, 0, 0, 0, 0};
+  declaration.elements[1] = {0, uint16_t(offsetof(GeometryVertex, color)), 0x1A23A6, 0, 10, 0, 0};
+  declaration.elements[2] = {0, uint16_t(offsetof(GeometryVertex, uv)), 0x2C23A5, 0, 5, 0, 0};
+  return declaration;
+}
+
 void ConfigureGeometryFixture(Fixture& f, uint64_t vertex_hash = 1, uint64_t pixel_hash = 2) {
   RegisterShaderCommand vertex{}; vertex.shader = 1; vertex.hash = vertex_hash; vertex.stage = ShaderStage::kVertex;
   RegisterShaderCommand pixel{}; pixel.shader = 2; pixel.hash = pixel_hash; pixel.stage = ShaderStage::kPixel;
   f.Submit(vertex); f.Submit(pixel);
-  RegisterVertexDeclarationCommand declaration{};
-  declaration.device = f.arena; declaration.declaration = 3; declaration.element_count = 3;
-  declaration.elements[0] = {0, uint16_t(offsetof(GeometryVertex, position)), 0x1A23A6, 0, 0, 0, 0};
-  declaration.elements[1] = {0, uint16_t(offsetof(GeometryVertex, color)), 0x1A23A6, 0, 10, 0, 0};
-  declaration.elements[2] = {0, uint16_t(offsetof(GeometryVertex, uv)), 0x2C23A5, 0, 5, 0, 0};
+  const auto declaration = GeometryFixtureLayout(f.arena);
   f.Submit(declaration);
   SetShaderCommand bind{}; bind.device = f.arena;
   bind.header = {sizeof(bind), CommandType::kSetVertexShader}; bind.shader = 1; f.Submit(bind);
@@ -148,9 +153,9 @@ void ExerciseGeometryDraws(Fixture& f, bool scaled) {
   SubmitGeometry(f, quad, uint32_t(xenos::PrimitiveType::kQuadList), full);
   phase.event = RenderPhaseEvent::kEnd; f.Submit(phase);
   SubmitGeometry(f, quad, uint32_t(xenos::PrimitiveType::kQuadList), full);
+  CheckGeometryPixels(f, surface, texture, full, "continuous pass across markers");
   Check(f.renderer.statistics().render_passes_created == pass_before.render_passes_created + 1,
         "Profiling phase markers split an otherwise unchanged render pass");
-  CheckGeometryPixels(f, surface, texture, full, "continuous pass across markers");
   // Disabling depth or color writes does not unbind the title's attachment.
   // Keep the pass if only pipeline write/test state changed, then prove that
   // writes really remain disabled and an actual target change still splits it.
@@ -175,9 +180,9 @@ void ExerciseGeometryDraws(Fixture& f, bool scaled) {
   f.Word(f.arena + kPackedColorWriteMaskOffset, 0);
   SubmitGeometry(f, quad, uint32_t(xenos::PrimitiveType::kQuadList), {0, 0, 0, 0});
   f.Word(f.arena + kPackedColorWriteMaskOffset, 0xF);
+  CheckGeometryPixels(f, surface, texture, full, "disabled color write preservation");
   Check(f.renderer.statistics().render_passes_created == before_toggles.render_passes_created + 1,
         "Inactive but still bound attachments caused redundant store/load passes");
-  CheckGeometryPixels(f, surface, texture, full, "disabled color write preservation");
   // A draw with every output disabled still uses the same bound surfaces.
   // It must not detach color and then reload it for the next visible draw.
   f.Bind(surface, {}); f.Word(f.arena + kDepthEnableOffset, 0);
@@ -187,20 +192,21 @@ void ExerciseGeometryDraws(Fixture& f, bool scaled) {
   SubmitGeometry(f, quad, uint32_t(xenos::PrimitiveType::kQuadList), {0, 0, 0, 0});
   f.Word(f.arena + kPackedColorWriteMaskOffset, 0xF);
   SubmitGeometry(f, quad, uint32_t(xenos::PrimitiveType::kQuadList), full);
+  CheckGeometryPixels(f, surface, texture, full, "fully masked draw preservation");
   Check(f.renderer.statistics().render_passes_created == before_no_output.render_passes_created + 1,
         "Fully masked draw detached and reloaded unchanged bound attachments");
-  CheckGeometryPixels(f, surface, texture, full, "fully masked draw preservation");
   const auto other_surface = f.Surface(false, 0);
   f.Bind(other_surface, {}); f.Word(f.arena + kDepthEnableOffset, 0);
   const auto before_target_change = f.renderer.statistics();
   SubmitGeometry(f, quad, uint32_t(xenos::PrimitiveType::kQuadList), full);
-  Check(f.renderer.statistics().render_passes_created == before_target_change.render_passes_created + 1,
-        "A changed attachment incorrectly reused an earlier pass");
+  Check(f.renderer.statistics().render_passes_created == before_target_change.render_passes_created &&
+        f.renderer.statistics().scene_queued == 1,
+        "An attachment change encoded a not-yet-sealed draw");
   f.Bind(surface, {});
   SubmitGeometry(f, quad, uint32_t(xenos::PrimitiveType::kQuadList), full);
+  CheckGeometryPixels(f, surface, texture, full, "restored target coverage");
   Check(f.renderer.statistics().render_passes_created == before_target_change.render_passes_created + 2,
         "Switching back to an earlier target failed to restore its render pass");
-  CheckGeometryPixels(f, surface, texture, full, "restored target coverage");
   // Every ordering of the three supplied corners must reconstruct the fourth.
   const std::array<GeometryVertex, 3> corners{quad[0], quad[1], quad[3]};
   std::array<size_t, 3> order{0, 1, 2};

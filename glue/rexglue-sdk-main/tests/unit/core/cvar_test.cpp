@@ -377,6 +377,34 @@ TEST_CASE("cvar TOML serialization", "[cvar]") {
   CHECK(toml.find("test_bool_flag") == std::string::npos);
 }
 
+TEST_CASE("cvar SaveConfig never persists launch-argument values", "[cvar]") {
+  rex::cvar::testing::ResetAllForTesting();
+  auto config_path = std::filesystem::temp_directory_path() / "test_cli_persistence.toml";
+  {
+    std::ofstream file(config_path);
+    file << "test_int32_flag = 7\n";
+  }
+  char argv0[] = "cvar_test";
+  char arg_int[] = "--test_int32_flag=123";
+  char arg_bool[] = "--test_bool_flag";
+  char arg_string[] = "--test_string_flag=cli";
+  char* argv[] = {argv0, arg_int, arg_bool, arg_string};
+  rex::cvar::Init(4, argv);
+  rex::cvar::LoadConfig(config_path);
+  CHECK(REXCVAR_GET(test_int32_flag) == 123);  // the launch argument wins for this run
+  CHECK(REXCVAR_GET(test_bool_flag) == true);
+  REXCVAR_SET(test_string_flag, "menu");  // changed at runtime after launch
+
+  const auto toml = rex::cvar::SerializeToTOML();
+  CHECK(toml.find("test_int32_flag = 7") != std::string::npos);    // saved value kept
+  CHECK(toml.find("test_int32_flag = 123") == std::string::npos);  // override not saved
+  CHECK(toml.find("test_bool_flag") == std::string::npos);         // override-only key
+  CHECK(toml.find("test_string_flag = \"menu\"") != std::string::npos);  // runtime change
+
+  std::filesystem::remove(config_path);
+  rex::cvar::testing::ResetAllForTesting();
+}
+
 TEST_CASE("cvar metadata integration test", "[cvar][integration]") {
   rex::cvar::testing::ResetAllForTesting();
 

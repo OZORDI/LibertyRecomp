@@ -24,6 +24,7 @@ struct UiContext {
   bool active = false;
   uint64_t generation = 0;
 };
+void TransformScreenVertex(PPCContext&);
 void Publish(Extent render, Extent output);
 inline void PublishOutput(Extent render, Extent output) {
   Publish(render, output);

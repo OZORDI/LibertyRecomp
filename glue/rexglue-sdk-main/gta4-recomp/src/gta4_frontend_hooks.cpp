@@ -1,3 +1,4 @@
+#include "gta4_renderer_policy.h"
 #include "gta4_quicksave_hooks.h"
 #include "gta4_aspect_hooks.h"
 #include "gta4_frontend_hooks.h"
@@ -161,12 +162,7 @@ enum class TextId : uint8_t {
   kMsaa4xSmaa,
   kSsaa2x,
   kSsaa4x,
-  kSsaa6x,
   kSsaa8x,
-  kSsaa10x,
-  kSsaa12x,
-  kSsaa14x,
-  kSsaa16x,
   kLow,
   kMedium,
   kHigh,
@@ -206,6 +202,7 @@ enum class TextId : uint8_t {
   kUltraPerformance,
   kFsr3FrameGeneration,
   kDlssFrameGeneration,
+  kXess,
   kCount,
 };
 
@@ -331,12 +328,7 @@ constexpr std::array kAntiAliasingChoices = {
     Choice{"msaa4x_smaa", TextId::kMsaa4xSmaa},
     Choice{"ssaa2x", TextId::kSsaa2x},
     Choice{"ssaa4x", TextId::kSsaa4x},
-    Choice{"ssaa6x", TextId::kSsaa6x},
     Choice{"ssaa8x", TextId::kSsaa8x},
-    Choice{"ssaa10x", TextId::kSsaa10x},
-    Choice{"ssaa12x", TextId::kSsaa12x},
-    Choice{"ssaa14x", TextId::kSsaa14x},
-    Choice{"ssaa16x", TextId::kSsaa16x},
 };
 constexpr std::array kUpscalerChoices = {
     Choice{"native", TextId::kNative},
@@ -346,6 +338,9 @@ constexpr std::array kUpscalerChoices = {
 #endif
 #if defined(LIBERTY_HAS_DLSS)
     Choice{"dlss", TextId::kDlss},
+#endif
+#if defined(LIBERTY_HAS_XESS)
+    Choice{"xess", TextId::kXess},
 #endif
 #if REX_PLATFORM_MAC && !REX_PLATFORM_IOS
     Choice{"metalfx", TextId::kMetalFxUpscaler},
@@ -553,12 +548,7 @@ constexpr std::array<std::string_view, static_cast<size_t>(TextId::kCount)> kStr
     "MSAA 4x + SMAA",
     "SSAA 2x",
     "SSAA 4x",
-    "SSAA 6x",
     "SSAA 8x",
-    "SSAA 10x",
-    "SSAA 12x",
-    "SSAA 14x",
-    "SSAA 16x",
     "Low",
     "Medium",
     "High",
@@ -598,6 +588,7 @@ constexpr std::array<std::string_view, static_cast<size_t>(TextId::kCount)> kStr
     "Ultra Performance",
     "FSR 2x",
     "DLSS 2x",
+    "XeSS",
 };
 
 struct NativePageState {
@@ -1081,7 +1072,7 @@ Setting ResolveSetting(const Setting& setting) {
   Setting resolved = setting;
   if (setting.binding == SettingBinding::kUpscalingQuality) {
     const auto upscaler = rex::cvar::GetFlagByName("gta4_native_upscaler");
-    if (upscaler == "fsr3" || upscaler == "dlss") {
+    if (upscaler == "fsr3" || upscaler == "dlss" || upscaler == "xess") {
       resolved.cvar = "gta4_temporal_upscaler_quality";
       resolved.choices = kTemporalQualityChoices.data();
       resolved.choice_count = kTemporalQualityChoices.size();
@@ -1099,6 +1090,7 @@ bool ChoiceAvailable(const Setting& setting, std::string_view value, uint32_t ca
     if (value == "metalfx") return capabilities & kCapabilityMetalFxTemporalUpscaling;
     if (value == "fsr3") return capabilities & kCapabilityFsr3Upscaling;
     if (value == "dlss") return capabilities & kCapabilityDlssUpscaling;
+    if (value == "xess") return capabilities & kCapabilityXessUpscaling;
   } else if (setting.binding == SettingBinding::kFrameGeneration) {
     if (value == "metalfx") return capabilities & kCapabilityMetalFxFrameGeneration;
     if (value == "fsr3") return capabilities & kCapabilityFsrFrameGeneration;
@@ -1142,7 +1134,7 @@ std::string CurrentSettingValue(const Setting& source) {
     return value == "true" ? "metalfx" : "off";
   }
   // Empty delegates to the title default; pending choices never swap a live plugin.
-  if (setting.cvar == "gpu_plugin" && value.empty()) value = "gta4-native";
+  if (setting.cvar == "gpu_plugin" && value.empty()) value = gta4::renderer::kDefaultPlugin;
   if (setting.cvar == "gta4_present_mode" && value != "immediate")
     value = "vsync";  // Legacy auto/FIFO/mailbox settings all synchronize.
   if (std::string_view(setting.cvar) == "gta4_aspect_ratio" && value == "original")
@@ -1613,15 +1605,15 @@ void ChangeSetting(const Setting& source, int32_t delta) {
   const Choice& choice = setting.choices[index];
   if (native_generation && choice.value != "off") {
     const auto upscaler = rex::cvar::GetFlagByName("gta4_native_upscaler");
-    if (upscaler != "fsr3" && upscaler != "dlss") {
-      REXLOG_WARN("Select FSR 3.1 or DLSS before enabling frame generation; Native AA quality keeps native resolution");
+    if (upscaler != "fsr3" && upscaler != "dlss" && upscaler != "xess") {
+      REXLOG_WARN("Select FSR 3.1, DLSS or XeSS before enabling frame generation; Native AA quality keeps native resolution");
       return;
     }
     if (rex::cvar::GetFlagByName("gta4_present_mode") == "immediate")
       rex::cvar::SetFlagByName("gta4_present_mode", "vsync");
   }
   if (setting.binding == SettingBinding::kUpscaler &&
-      (choice.value == "fsr3" || choice.value == "dlss") &&
+      (choice.value == "fsr3" || choice.value == "dlss" || choice.value == "xess") &&
       rex::graphics::gta4_native::UsesSceneMsaa(
           rex::graphics::gta4_native::GetConfiguredAntiAliasingMode())) {
     REXLOG_WARN("Select a single-sample anti-aliasing mode before temporal upscaling");

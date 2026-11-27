@@ -52,6 +52,8 @@
 #include <rex/logging.h>
 #include <rex/cvar.h>
 #include <rex/graphics/gta4_native/options.h>
+#include <rex/graphics/gta4_native/scene_context.h>
+#include <rex/graphics/gta4_native/scene_publication.h>
 #include <rex/chrono/clock.h>
 #include <rex/dbg.h>
 #include <rex/diagnostics/policy.h>
@@ -1212,6 +1214,8 @@ const char* RendererAntiAliasingCompatibilityName(AntiAliasingCompatibility comp
       return "legacy-scene-msaa";
     case AntiAliasingCompatibility::kLegacySpatialToggle:
       return "legacy-spatial-toggle";
+    case AntiAliasingCompatibility::kLegacySupersampling:
+      return "legacy-supersampling";
     case AntiAliasingCompatibility::kFallbackOff:
       return "fallback-off";
   }
@@ -3419,6 +3423,17 @@ bool Gta4NativeGraphicsSystem::SubmitTitleCommand(uint32_t title_id, uint32_t ab
     if(!UnpackGpuPassEnvelope(title_command,title_command_size,title_command_abi,gpu_pass_origin))return false;
     abi_version=title_command_abi;
   }
+  // The Metal observation envelope must remain transparent to the Vulkan
+  // compatibility path when a diagnostic launch switches renderer plugins.
+  if (abi_version == scene::kEnvelopeAbi) {
+    scene::Context observation{};
+    if (!scene::Unpack(title_command, title_command_size, title_command_abi, observation)) return false;
+    abi_version = title_command_abi;
+  }
+  if (abi_version == scene::kPublicationAbi) {
+    scene::TaskCompleted completed;
+    return scene::UnpackTaskCompleted(title_command,title_command_size,title_command_abi,gpu_pass_origin,completed);
+  }
   FireTraceContext fire_context{};
   const bool fire_envelope = abi_version == kFireTraceEnvelopeAbi;
   if (fire_envelope && (!FireTraceConfig().enabled || !UnpackFireTraceEnvelope(
@@ -3562,7 +3577,7 @@ bool Gta4NativeGraphicsSystem::ExecuteTitleCommand(uint32_t title_id, uint32_t a
       return true;
     };
     if (!query.output_width || !query.output_height ||
-        query.provider > TemporalUpscalerProvider::kDlss ||
+        query.provider > TemporalUpscalerProvider::kXess ||
         query.quality > TemporalUpscalerQuality::kUltraPerformance) {
       answer.status = TemporalUpscalerStatus::kInvalidRequest;
       return finish();
@@ -3585,8 +3600,10 @@ bool Gta4NativeGraphicsSystem::ExecuteTitleCommand(uint32_t title_id, uint32_t a
       return finish();
     }
     answer.capabilities = QueryTemporalCapabilities();
-    const uint32_t required = query.provider == TemporalUpscalerProvider::kFsr3
-        ? kCapabilityFsr3Upscaling : kCapabilityDlssUpscaling;
+    const uint32_t required =
+        query.provider == TemporalUpscalerProvider::kFsr3 ? kCapabilityFsr3Upscaling :
+        query.provider == TemporalUpscalerProvider::kXess ? kCapabilityXessUpscaling :
+                                                            kCapabilityDlssUpscaling;
     if (!(answer.capabilities & required)) {
       answer.status = temporal_assets_ready_ ? TemporalUpscalerStatus::kUnsupportedDevice
                                             : TemporalUpscalerStatus::kIncompleteTemporalInputs;
@@ -3607,6 +3624,21 @@ bool Gta4NativeGraphicsSystem::ExecuteTitleCommand(uint32_t title_id, uint32_t a
         answer.status = TemporalUpscalerStatus::kUnsupportedQuality;
         return finish();
       }
+    } else if (query.provider == TemporalUpscalerProvider::kXess) {
+      if (!xess_upscaler_.Initialize(*vulkan_device)) {
+        answer.status = TemporalUpscalerStatus::kMissingRuntime;
+        return finish();
+      }
+      temporal::XessOptimalSettings settings;
+      if (!xess_upscaler_.QueryOptimalSettings(output, query.quality, settings)) {
+        answer.status = TemporalUpscalerStatus::kUnsupportedQuality;
+        return finish();
+      }
+      render = settings.render_extent;
+      // XeSS guide: Halton with at least 8 * (output / input)^2 phases.
+      const auto jitter = temporal::ReconstructionJitter(query.sequence, render, output);
+      if (!jitter) { answer.status = TemporalUpscalerStatus::kInvalidRequest; return finish(); }
+      answer.jitter = *jitter;
     } else {
       if (!dlss_upscaler_.Initialize(*vulkan_device)) {
         answer.status = TemporalUpscalerStatus::kUnsupportedDevice;
@@ -19844,7 +19876,7 @@ bool Gta4NativeGraphicsSystem::BindCommonDrawState(
         (command.used_texture_mask & (1u << stage)) && !(vertex_textures & (1u << stage));
     const float bias = NativeSamplerLodBias(command.texture_fetches[stage].lod_bias,
         vulkan_device->properties().maxSamplerLodBias) +
-        temporal::ReconstructionMipBias(temporal_configuration_, material);
+        temporal::ReconstructionMipBias(temporal_configuration_, temporal_provider_, material);
     // Bias is applied in translated SampleBias instructions, so its effective
     // value belongs to this shared-constant key, not the zero-bias VkSampler.
     shared_key.sampler_lod_bias_bits[stage] = std::bit_cast<uint32_t>(std::clamp(bias,
@@ -33797,6 +33829,7 @@ void Gta4NativeGraphicsSystem::Shutdown() {
     std::lock_guard lock(temporal_provider_mutex_);
     fsr_upscaler_.Shutdown();
     dlss_upscaler_.Shutdown();
+    xess_upscaler_.Shutdown();
     temporal_geometry_history_.Reset();
   }
 

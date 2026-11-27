@@ -1,6 +1,9 @@
+#include "scene_native_pass.h"
 #include "material_binding.h"
 #include <rex/graphics/gta4_native/fusion_tone_lut.h>
+#include <rex/graphics/gta4_native/surface_view.h>
 #include "renderer_state.h"
+#include "hot_cvars.h"
 #include "../gta4_native/modern_shader_options.h"
 #include <rex/diagnostics/policy.h>
 #include <rex/logging.h>
@@ -30,13 +33,12 @@ template<class T> std::span<const uint8_t> Bytes(const T& value) {
 }
 }
 
-bool Renderer::State::CaptureTargets(std::span<const uint8_t> guest,uint32_t colors,bool depth,
+bool Renderer::State::CaptureTargets(const scene::ViewInput& view,uint32_t colors,bool depth,
     Targets& target,std::string& error) {
   using namespace gta4_native;
   target={};
-  for(uint32_t i=0;i<kRenderTargetCount;++i)
-    color_bindings[i]=memory.Surface(GuestWord(guest,12432+i*sizeof(uint32_t)));
-  depth_binding=memory.Surface(GuestWord(guest,12448));
+  color_bindings=view.colors;
+  depth_binding=view.depth;
   bool any=false,all_multisampled=true,reflection=false;
   auto inspect=[&](const SurfaceDescriptor& descriptor) {
     if(!descriptor.handle) return;
@@ -92,13 +94,29 @@ bool Renderer::State::CaptureTargets(std::span<const uint8_t> guest,uint32_t col
   // them whenever a material disables depth or color writes. The sampled texture
   // store uses separate resolved images; every resolve/upload/readback still
   // closes the encoder before introducing a sampling dependency.
-  if (render && target.width && !reflection && target.width == active_targets.width &&
+  // active_targets is cleared by EndRender (every image operation, readback,
+  // flush and publication), not by a task-completion seal: sealed adjacent
+  // owned segments are joined into one consumer encoder (EncodeFollowing), so
+  // retention must survive CompleteTask -> Drain(kTaskChange). Gating it on
+  // pending() split deferred lighting into one render pass per draw.
+  if (target.width && !reflection &&
+      target.width == active_targets.width &&
       target.height == active_targets.height && target.samples == active_targets.samples &&
       target.logical_width == active_targets.logical_width && target.logical_height == active_targets.logical_height) {
+    // A retained attachment is never written by this draw. Accept the same
+    // surface object and host image when its decoded view is unchanged: that
+    // is the identity ResourceStore::Surface itself uses to return the same
+    // image. Deferred lighting rebinds RT0 for each stencil-mark draw with only
+    // surface+28 bits outside the EDRAM base (address & 0x7FF) changed.
     const auto retained = [&](const std::shared_ptr<SurfaceResource>& previous, const SurfaceDescriptor& binding) {
-      return previous && !resources.IsReflection(binding.handle) &&
-          NativeProducerResolveDescriptorsEqual(previous->descriptor, binding) &&
-          resources.FindSurface(binding.handle) == previous;
+      if (!previous || resources.IsReflection(binding.handle) || resources.FindSurface(binding.handle) != previous)
+        return false;
+      if (NativeProducerResolveDescriptorsEqual(previous->descriptor, binding)) return true;
+      GuestSurfaceView stored{}, bound{};
+      return previous->descriptor.handle == binding.handle && previous->descriptor.flags == binding.flags &&
+          previous->descriptor.format == binding.format &&
+          DecodeGuestSurfaceView(previous->descriptor, previous->depth, stored) &&
+          DecodeGuestSurfaceView(binding, previous->depth, bound) && stored == bound;
     };
     for (size_t i = 0; i < target.colors.size(); ++i) {
       if (!target.colors[i] && retained(active_targets.colors[i], color_bindings[i])) {
@@ -111,124 +129,39 @@ bool Renderer::State::CaptureTargets(std::span<const uint8_t> guest,uint32_t col
   return true;
 }
 
-bool Renderer::State::BeginRender(const Targets& target,std::string& error) {
-  bool same = bool(render) && active_targets.depth == target.depth &&
-      active_targets.width == target.width && active_targets.height == target.height &&
-      active_targets.samples == target.samples &&
-      active_targets.temporal_motion==target.temporal_motion&&active_targets.temporal_reactive==target.temporal_reactive&&active_targets.temporal_ui==target.temporal_ui;
-  for(size_t i=0;i<target.colors.size();++i) same&=active_targets.colors[i]==target.colors[i];
-  if(same) return true;
-  if (rex::diagnostics::IsEnabled(rex::diagnostics::Category::kNativeTrace)) {
-    size_t reason = render ? 0 : 64;
-    if (render) {
-      for (size_t i = 0; i < target.colors.size(); ++i)
-        if (active_targets.colors[i] != target.colors[i]) reason |= size_t{1} << i;
-      if (active_targets.depth != target.depth) reason |= 16;
-      if (active_targets.width != target.width || active_targets.height != target.height ||
-          active_targets.samples != target.samples) reason |= 32;
-    }
-    ++pass_breaks[reason];
-    if (reason == 1 && pass_details_logged < 16) {
-      ++pass_details_logged;
-      const auto old = active_targets.colors[0];
-      const auto next = target.colors[0];
-      REXLOG_INFO("gta4-metal-pass-detail phase={} old={:08X}@{} next={:08X}@{} bound={:08X} depth={:08X} old-flags={:08X} bound-flags={:08X} extent={}x{}",
-          uint32_t(Phase()), old ? old->descriptor.handle : 0, old ? old->generation : 0,
-          next ? next->descriptor.handle : 0, next ? next->generation : 0,
-          color_bindings[0].handle, depth_binding.handle, old ? old->descriptor.flags : 0,
-          color_bindings[0].flags, target.width, target.height);
-    }
-  }
-  EndRender();
-  auto pass=[MTLRenderPassDescriptor renderPassDescriptor];
-  pass.visibilityResultBuffer=sky_visibility;
-  for(size_t i=0;i<target.colors.size();++i) {
-    auto& color=target.colors[i]; if(!color) continue;
-    pass.colorAttachments[i].texture=color->image;
-    pass.colorAttachments[i].loadAction=color->pending_clear.aspects ? MTLLoadActionClear : color->initialized?MTLLoadActionLoad:MTLLoadActionClear;
-    pass.colorAttachments[i].storeAction=MTLStoreActionStore;
-    const auto& clear_color = color->pending_clear.color;
-    pass.colorAttachments[i].clearColor=color->pending_clear.aspects
-        ? MTLClearColorMake(clear_color[0],clear_color[1],clear_color[2],clear_color[3])
-        : MTLClearColorMake(0,0,0,0);
-  }
-  if(target.depth) {
-    pass.depthAttachment.texture=target.depth->image;
-    pass.stencilAttachment.texture=target.depth->image;
-    const auto& clear = target.depth->pending_clear;
-    pass.depthAttachment.loadAction=(clear.aspects & kContentDepth) ? MTLLoadActionClear :
-        target.depth->initialized?MTLLoadActionLoad:MTLLoadActionClear;
-    pass.stencilAttachment.loadAction=(clear.aspects & kContentStencil) ? MTLLoadActionClear :
-        target.depth->initialized?MTLLoadActionLoad:MTLLoadActionClear;
-    pass.depthAttachment.storeAction=pass.stencilAttachment.storeAction=MTLStoreActionStore;
-    pass.depthAttachment.clearDepth=clear.depth; pass.stencilAttachment.clearStencil=clear.stencil;
-  }
-  const auto extra=[&](NSUInteger index,id<MTLTexture> image){
-    pass.colorAttachments[index].texture=image;pass.colorAttachments[index].loadAction=MTLLoadActionLoad;pass.colorAttachments[index].storeAction=MTLStoreActionStore;
-  };
-  if(target.temporal_motion||target.temporal_reactive){extra(4,temporal_scene.inputs.motion);extra(5,temporal_scene.inputs.reactive);}
-  if(target.temporal_motion)extra(6,temporal_scene.inputs.previous_depth);
-  if(target.temporal_ui){extra(6,temporal_scene.ui_add);extra(7,temporal_scene.ui_transmit);}
-  pass.renderTargetWidth=target.width; pass.renderTargetHeight=target.height;
-  pass.defaultRasterSampleCount=target.samples;
-  render=[commands renderCommandEncoderWithDescriptor:pass];
-  if(!render) {error="Metal render pass creation failed"; return false;}
-  ++render_passes_created;
-  bindings.Reset(cache_encoder_state);
-  if(profile_enabled) {
-    scope_profile.Begin(submitted+1,++next_scope,target.width,target.height);
-    render.label=[NSString stringWithFormat:@"Liberty scene r%llu s%llu",submitted+1,next_scope];
-  } else render.label=@"Liberty game draws";
-  for (size_t i = 0; i < target.colors.size(); ++i) {
-    const auto& color = target.colors[i];
-    if (!color) continue;
-    if (pass.colorAttachments[i].loadAction == MTLLoadActionClear) {
-      color->content_mask |= kContentColor;
-      color->content_serial = ++content_serial;
-    }
-    color->initialized = true;
-  }
-  if (target.depth) {
-    uint32_t initialized = 0;
-    if (pass.depthAttachment.loadAction == MTLLoadActionClear) initialized |= kContentDepth;
-    if (pass.stencilAttachment.loadAction == MTLLoadActionClear) initialized |= kContentStencil;
-    target.depth->content_mask |= initialized;
-    if (initialized) target.depth->content_serial = ++content_serial;
-    target.depth->initialized = true;
-  }
-  for (const auto& color : target.colors) ConsumePendingClear(color);
-  ConsumePendingClear(target.depth);
-  active_targets=target; return true;
-}
-
-bool Renderer::State::Draw(const gta4_native::CommandHeader& header,std::span<const std::byte> bytes,
-    std::string& error) {
+bool Renderer::State::CaptureSceneInput(const scene::Input& input,std::string& error) {
   using namespace gta4_native;
-  diagnostic_point="draw.guest-state";
-  uint32_t guest_device=0,type=0,first=0,count=0,up_stride=0,up_address=0,up_size=0,restart_value=0;
-  int32_t base_vertex=0;
-  bool indexed=false,restart=false,up=false;
-  LightingContext lighting{};
-  if(header.type==CommandType::kDrawPrimitive) {
-    const auto c=ReadCommand<DrawPrimitiveCommand>(bytes);
-    lighting=c.lighting;
-    guest_device=c.device; type=c.primitive_type; first=c.start_vertex; count=c.vertex_count;
-  } else if(header.type==CommandType::kDrawPrimitiveUp) {
-    const auto c=ReadCommand<DrawPrimitiveUpCommand>(bytes); up=true;
-    lighting=c.lighting;
-    guest_device=c.device; type=c.primitive_type; count=c.vertex_count;
-    up_stride=c.stride; up_address=c.vertex_data; up_size=c.vertex_data_size;
-  } else {
-    const auto c=ReadCommand<DrawIndexedPrimitiveCommand>(bytes); indexed=true;
-    lighting=c.lighting;
-    guest_device=c.device; type=c.primitive_type; first=c.start_index; count=c.index_count;
-    base_vertex=c.base_vertex; restart=c.primitive_restart_enabled; restart_value=c.primitive_restart_index;
-  }
+  diagnostic_point="scene.source";
+  const auto& range=input.primitive;
+  const uint32_t guest_device=input.device;
+  uint32_t type=range.topology,first=range.first,count=range.count;
+  const uint32_t up_stride=range.inline_stride,restart_value=range.restart_index;
+  const size_t up_size=range.inline_vertices.size();
+  int32_t base_vertex=range.base_vertex;
+  bool indexed=range.source==scene::PrimitiveInput::Source::kIndexed;
+  const bool restart=range.restart,up=range.source==scene::PrimitiveInput::Source::kInline;
+  const LightingContext& lighting=input.lighting;
   if(!count) return true;
-  if(count>16u*1024u*1024u || uint64_t(first)+count>UINT32_MAX) {error="Draw range exceeds its bound"; return false;}
-  const auto guest=memory.Read(guest_device,kGuestDeviceSize);
-  if(guest.empty()) {error="Unmapped guest device state"; return false;}
-  auto fixed=DecodeFixedState(guest);
+  if(count>16u*1024u*1024u || uint64_t(first)+count>UINT32_MAX) {error="Scene primitive range exceeds its bound"; return false;}
+  if(input.material.vertex_constants.size()!=0x1000 || input.material.pixel_constants.size()!=0xE00 ||
+      !input.geometry.layout) {error="Scene material or geometry inputs are incomplete";return false;}
+  if(!UseSceneLayout(input.geometry.layout,error))return false;
+  vertex_shader=input.material.vertex_program;pixel_shader=input.material.pixel_program;
+  declaration=input.geometry.layout->handle;index_buffer=input.geometry.indices;
+  for(size_t i=0;i<streams.size();++i) {
+    const auto& source=input.geometry.streams[i];streams[i]={source.handle,source.offset,source.stride};
+  }
+  {
+    const auto checked=scene_resource_tracking.Apply(resources,input);
+    if (checked.ambiguous_gpu || checked.capacity_failures) {
+      ++scene_allocation_diagnostics;
+      if (scene_allocation_diagnostics<=4 || scene_allocation_diagnostics%4096==0)
+        REXLOG_INFO("gta4-scene: allocation-evidence ambiguous-gpu={} incomplete={} capacity={} retired={} checked={} history=unknown",
+            checked.ambiguous_gpu,checked.incomplete,checked.capacity_failures,
+            checked.lifetime_retirements,checked.content_validations);
+    }
+  }
+  auto fixed=input.material.raster;
   const uint32_t source_first=first,source_count=count;
   const bool source_indexed=indexed;
   if(HasUnsupportedNativeUserClipPlanes(fixed.clip_control)) {error="Unsupported guest clip plane configuration"; return false;}
@@ -240,9 +173,19 @@ bool Renderer::State::Draw(const gta4_native::CommandHeader& header,std::span<co
   if(!Begin(error)) return false;
   Targets targets;
   diagnostic_point="draw.targets";
-  if(!CaptureTargets(guest,requested_colors,fixed.depth_enable||fixed.stencil_enable,targets,error)) return false;
+  if(!CaptureTargets(input.View(),requested_colors,fixed.depth_enable||fixed.stencil_enable,targets,error)) return false;
+  const auto skipped=[&](const char* reason) {
+    if (!cadence_active || cadence_skip_reports>=16) return;
+    ++cadence_skip_reports;
+    REXLOG_INFO("gta4-cadence-skipped: reason={} ps={:016X} target={:08X} extent={}x{} count={} samples={:X} viewport={},{},{},{} scissor={},{},{},{}",
+        reason,pixel==shaders.end()?0:pixel->second.hash,color_bindings[0].handle,targets.width,targets.height,count,fixed.sample_mask,
+        std::bit_cast<float>(fixed.viewport_bits[0]),std::bit_cast<float>(fixed.viewport_bits[1]),
+        std::bit_cast<float>(fixed.viewport_bits[2]),std::bit_cast<float>(fixed.viewport_bits[3]),
+        fixed.scissor[0],fixed.scissor[1],fixed.scissor[2],fixed.scissor[3]);
+  };
   if(!temporal::FiniteViewport(fixed)){error="Nonfinite viewport";return false;}
   if(!temporal::RasterHasArea(fixed,targets.logical_width,targets.logical_height)){
+    skipped("empty-viewport-or-scissor");
     modern_diagnostics.SkySkipped(diagnostic_command,pixel==shaders.end()?0:pixel->second.hash,
         uint32_t(Phase()),"empty-viewport-or-scissor");return true;
   }
@@ -256,7 +199,7 @@ bool Renderer::State::Draw(const gta4_native::CommandHeader& header,std::span<co
     guest_samples = 1u << targets.depth->descriptor.sample_type;
   const auto mask=SelectNativePipelineSampleMask(fixed.sample_mask,guest_samples,targets.samples);
   if(!mask.representable) {error="Guest sample mask cannot be represented at the selected sample count"; return false;}
-  if(!mask.host_mask){modern_diagnostics.SkySkipped(diagnostic_command,pixel==shaders.end()?0:pixel->second.hash,
+  if(!mask.host_mask){skipped("zero-sample-mask");modern_diagnostics.SkySkipped(diagnostic_command,pixel==shaders.end()?0:pixel->second.hash,
       uint32_t(Phase()),"zero-sample-mask");return true;}
   if(mask.host_mask!=NativeActiveSampleBits(targets.samples)) {
     error="Partial fixed sample mask requires a Metal raster-mask shader variant"; return false;
@@ -267,18 +210,18 @@ bool Renderer::State::Draw(const gta4_native::CommandHeader& header,std::span<co
   // Start all independent texture misses before pipeline and geometry work.
   // SetTexture provides earlier lookahead; this also covers unchanged bindings
   // whose backing was dirtied and any direct guest state updates.
-  if (rex::cvar::Query<bool>("gta4_metal_prepare_textures")) {
+  if (g_hot_cvars.prepare_textures.load(std::memory_order_relaxed)) {
     const auto vertex = shaders.find(vertex_shader);
     const uint32_t used = (vertex != shaders.end() ? vertex->second.used_texture_mask : 0) |
         (pixel != shaders.end() ? pixel->second.used_texture_mask : 0);
     for (uint32_t stage = 0; stage < kTextureStageCount; ++stage) {
       if (!(used & (1u << stage))) continue;
-      const uint32_t handle = GuestWord(guest, 0x30F8 + stage * sizeof(uint32_t));
+      const uint32_t handle = input.material.Bindings()[stage].handle;
       if (!handle) continue;
       xenos::xe_gpu_texture_fetch_t fetch{};
       auto* words = reinterpret_cast<uint32_t*>(&fetch);
       for (size_t word = 0; word < 6; ++word)
-        words[word] = GuestWord(guest, 0x480 + stage * 0x18 + word * sizeof(uint32_t));
+        words[word] = input.material.Bindings()[stage].fetch[word];
       resources.PrefetchTexture(handle, fetch);
     }
   }
@@ -326,8 +269,14 @@ bool Renderer::State::Draw(const gta4_native::CommandHeader& header,std::span<co
   bool scene_blending=false;
   for(size_t i=0;i<fixed.blend_controls.size();++i)
     if((requested_colors&(uint32_t{1}<<i))&&IsNativeBlendControlEnabled(fixed.blend_controls[i]))scene_blending=true;
-  targets.temporal_motion=world&&fixed.depth_enable&&fixed.depth_write_enable&&!scene_blending;
-  targets.temporal_reactive=(world||scene_policy.effect)&&!targets.temporal_motion&&requested_colors;
+  // A depth-writing world draw is the front surface wherever it passes the
+  // depth test, blended or not. It writes its own motion and expected previous
+  // depth, so depth, motion and previous depth always describe one surface
+  // (otherwise a blended depth writer leaves the occluded surface's vectors
+  // under its own depth). Blending additionally makes its color reactive.
+  targets.temporal_motion=world&&fixed.depth_enable&&fixed.depth_write_enable;
+  targets.temporal_reactive=(world||scene_policy.effect)&&requested_colors&&
+      (scene_blending||!targets.temporal_motion);
   targets.temporal_jitter=world&&temporal::AdmitJitter(temporal.jitter_decided,temporal.jitter_eligible,
       temporal.metadata.jitter_applied,execution_camera_matches,scene_policy.primary);
   targets.temporal_ui=temporal_extent&&temporal.ui_active&&temporal.composite_source&&targets.colors[0]==temporal.composite_source&&requested_colors;
@@ -354,7 +303,7 @@ bool Renderer::State::Draw(const gta4_native::CommandHeader& header,std::span<co
   diagnostic_point="draw.pipeline";
   auto* pipeline=DrawPipeline(targets,fixed,vdecl->second,up,up_stride,error);
   if(!pipeline) return false;
-  auto depth_state=DepthState(fixed,bool(targets.depth),error); if(!depth_state) return false;
+  auto depth_state=DescribeDepthState(fixed,bool(targets.depth),error); if(!depth_state) return false;
   diagnostic_point="draw.geometry";
   MTLPrimitiveType primitive;
   switch(type) {
@@ -368,7 +317,7 @@ bool Renderer::State::Draw(const gta4_native::CommandHeader& header,std::span<co
   id<MTLBuffer> indices=nil; size_t index_offset=0; bool index32=false;
   std::vector<uint32_t> converted_indices;
   if(indexed) {
-    index_buffer=GuestWord(guest,12428);
+    index_buffer=input.geometry.indices;
     indices=resources.IndexBuffer(index_buffer,index32,error); if(!indices) return false;
     const size_t element=index32?sizeof(uint32_t):sizeof(uint16_t);
     if((uint64_t(first)+count)>indices.length/element) {error="Index draw exceeds its captured buffer"; return false;}
@@ -403,22 +352,22 @@ bool Renderer::State::Draw(const gta4_native::CommandHeader& header,std::span<co
       for(uint32_t i=0;i<count;++i) {const uint32_t value=read(i); converted_indices.push_back(is_restart(value)?UINT32_MAX:value);}
     }
     if(converted_indices.empty()) return true;
-    const auto upload=Upload({reinterpret_cast<const uint8_t*>(converted_indices.data()),converted_indices.size()*sizeof(uint32_t)},false,error);
-    if(!upload) return false;
-    indices=upload.buffer; index_offset=upload.offset; indexed=true; index32=true;
+    // Converted topology remains owned CPU data until its sealed scene is consumed.
+    // There is no provisional GPU upload to copy a second time during capture.
+    indices=nil; index_offset=0; indexed=true; index32=true;
     count=uint32_t(converted_indices.size()); first=0;
   }
   std::array<id<MTLBuffer>,kVertexStreamCount> vertices{};
   std::array<NSUInteger,kVertexStreamCount> offsets{};
+  std::vector<uint8_t> scene_up_bytes;
   if(up) {
     if(up_size>4u*1024u*1024u || !up_stride || uint64_t(up_stride)*count>up_size) {
       // Converted fan/quad index count is not the original vertex count.
-      const auto original=ReadCommand<DrawPrimitiveUpCommand>(bytes);
-      if(!up_stride || uint64_t(up_stride)*original.vertex_count>up_size || up_size>4u*1024u*1024u) {
+      if(!up_stride || uint64_t(up_stride)*range.count>up_size || up_size>4u*1024u*1024u) {
         error="Invalid UP vertex payload extent"; return false;
       }
     }
-    const auto payload=memory.Read(up_address,up_size); if(payload.empty()) {error="Unmapped UP vertex payload"; return false;}
+    const auto payload=range.inline_vertices; if(payload.empty()) {error="Scene inline vertex payload is empty"; return false;}
     struct Input {uint32_t location; MetalVertexScalar numeric_type;};
     std::array<Input,kMetalArchiveMaximumAttributes> input_storage{};
     if(pipeline->vertex.attribute_count>input_storage.size()){error="UP vertex metadata exceeds its bound";return false;}
@@ -430,27 +379,26 @@ bool Renderer::State::Draw(const gta4_native::CommandHeader& header,std::span<co
     if (!expanded_size || expanded_size > 4u * 1024u * 1024u || (rectangle && count % 3)) {
       error = "Invalid rectangle-list payload extent"; return false;
     }
-    auto upload = frame->uploads.Allocate(context->device, size_t(expanded_size), 16);
-    if (!upload) { error = "UP vertex upload budget exceeded"; return false; }
+    scene_up_bytes.resize(size_t(expanded_size));
     if (rectangle) {
       // Do not read write-combined GPU uploads to synthesize the fourth corner.
       std::vector<uint8_t> host_vertices(payload.size());
       core::ConvertGuestVertexPayload(host_vertices.data(), payload.data(), payload.size(),
           vdecl->second, inputs, 0, 0, up_stride);
       if (!ExpandRectangleList(host_vertices, count, up_stride, vdecl->second.elements,
-          {static_cast<uint8_t*>(upload.data), size_t(expanded_size)})) {
+          scene_up_bytes)) {
         error = "Rectangle-list corner reconstruction failed"; return false;
       }
       count *= 2;
     } else {
-      core::ConvertGuestVertexPayload(static_cast<uint8_t*>(upload.data), payload.data(), payload.size(),
+      core::ConvertGuestVertexPayload(scene_up_bytes.data(), payload.data(), payload.size(),
           vdecl->second, inputs, 0, 0, up_stride);
     }
-    vertices[0]=upload.buffer; offsets[0]=upload.offset;
+    offsets[0]=0;
   } else {
     for(uint32_t i=0;i<kVertexStreamCount;++i) {
       if(!pipeline->strides[i]) continue;
-      const uint32_t handle=GuestWord(guest,12452+i*sizeof(uint32_t));
+      const uint32_t handle=input.geometry.streams[i].handle;
       if(!handle) {error="Active vertex stream has no guest backing"; return false;}
       vertices[i]=resources.VertexBuffer(handle,vdecl->second,pipeline->vertex,i,streams[i].offset,pipeline->strides[i],error);
       offsets[i]=streams[i].offset;
@@ -460,24 +408,24 @@ bool Renderer::State::Draw(const gta4_native::CommandHeader& header,std::span<co
   std::array<std::array<uint64_t,kTextureStageCount>,5> heaps{};
   for(size_t heap=0;heap<4;++heap) heaps[heap].fill(fallback_textures[heap].gpuResourceID._impl);
   heaps[4].fill(fallback_sampler.gpuResourceID._impl);
-  std::array<id<MTLResource>,kTextureStageCount+12> indirect{};
   std::array<id<MTLTexture>,kTextureStageCount> sampled_images{};
+  std::array<SceneDraw::Texture,kTextureStageCount> scene_textures{};
   std::array<ModernTextureTrace, 3> postfx_trace_inputs{};
   const bool trace_postfx = modern_diagnostics.enabled() && pipeline->has_pixel && SupportsSplitPostFx(pipeline->pixel.hash);
   diagnostic_point="draw.textures";
-  size_t indirect_count=0;
-  for(auto fallback:fallback_textures) indirect[indirect_count++]=fallback;
   core::SharedConstants shared{};
   const uint32_t used=pipeline->vertex.used_texture_mask | (pipeline->has_pixel?pipeline->pixel.used_texture_mask:0);
   for(uint32_t stage=0;stage<kTextureStageCount;++stage) {
     shared.texture_2d_indices[stage]=shared.texture_2d_array_indices[stage]=stage;
     shared.texture_3d_indices[stage]=shared.texture_cube_indices[stage]=shared.sampler_indices[stage]=stage;
     if(!(used&(1u<<stage))) continue;
-    const uint32_t handle=GuestWord(guest,0x30F8+stage*sizeof(uint32_t));
+    const uint32_t handle=input.material.Bindings()[stage].handle;
+    resources.RegisterFont(handle,input.material.Bindings()[stage].font_id);
     diagnostic_texture_stage=stage; diagnostic_texture_handle=handle;
     xenos::xe_gpu_texture_fetch_t fetch{};
     auto* words=reinterpret_cast<uint32_t*>(&fetch);
-    for(size_t word=0;word<6;++word) words[word]=GuestWord(guest,0x480+stage*0x18+word*sizeof(uint32_t));
+    for(size_t word=0;word<6;++word) words[word]=input.material.Bindings()[stage].fetch[word];
+    scene_textures[stage].fetch = std::bit_cast<std::array<uint32_t,6>>(fetch);
     shared.sampler_lod_bias[stage]=float(fetch.lod_bias)/32.0f;
     if(!handle) {
       if (fire_active) FireTraceLog("metal-texture",fmt::format("capture={} draw={} stage={} handle=0 fallback=true",fire_capture,fire_draw+1,stage));
@@ -514,11 +462,31 @@ bool Renderer::State::Draw(const gta4_native::CommandHeader& header,std::span<co
     const size_t heap=prepared?prepared->heap:image.textureType==MTLTextureTypeCube?3:image.textureType==MTLTextureType3D?2:image.textureType==MTLTextureType2DArray?1:0;
     heaps[heap][stage]=prepared?prepared->image_id:image.gpuResourceID._impl;
     heaps[4][stage]=prepared?prepared->sampler_id:sampler.gpuResourceID._impl;
-    indirect[indirect_count++]=image;
     sampled_images[stage]=image;
+    {
+      auto& captured = scene_textures[stage];
+      captured.image = image; captured.storage = resource->image; captured.sampler = sampler;
+      captured.handle = handle; captured.generation = resource->generation;
+      captured.serial = resource->content_serial;
+      captured.heap = uint32_t(heap);
+      captured.immutable = !resource->gpu_produced && !resource->packed_alias &&
+          !(resource->image.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite));
+      captured.source_image = image;
+      // Mutable GPU outputs are retained in this submission's ordering domain.
+      // Every overwrite/resolve/readback seals earlier consumers before proceeding.
+    }
     if (trace_postfx && stage < postfx_trace_inputs.size())
       postfx_trace_inputs[stage] = {handle, uint32_t(image.width), uint32_t(image.height), resource->generation, resource->initialized};
   }
+  const auto use_produced_image = [&](uint32_t stage, id<MTLTexture> image) {
+    auto& binding=scene_textures[stage];
+    binding.image=binding.storage=binding.source_image=image;
+    binding.handle=0; binding.generation=0; binding.serial=++content_serial;
+    binding.immutable=false; binding.owned_input.reset(); binding.heap=0;
+    if(!binding.sampler) binding.sampler=fallback_sampler;
+    sampled_images[stage]=image; heaps[0][stage]=image.gpuResourceID._impl;
+    heaps[4][stage]=binding.sampler.gpuResourceID._impl;
+  };
   diagnostic_point="draw.modern-effects";
   const bool cloud_draw = modern.settings().enabled && pipeline->has_pixel &&
       (pipeline->variant & 2u) && IsFusionSkyShader(pipeline->pixel.hash) &&
@@ -533,13 +501,12 @@ bool Renderer::State::Draw(const gta4_native::CommandHeader& header,std::span<co
         fusion_cloud_mask = [context->device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
       if (fusion_cloud_mask) {
         EndRender();
-        auto clear = [commands blitCommandEncoder];
-        if (clear) {
-          [clear fillBuffer:fusion_cloud_mask range:NSMakeRange(0, bytes) value:0];
-          [clear endEncoding];
-          fusion_cloud_width = targets.width; fusion_cloud_height = targets.height;
-          fusion_cloud_ready = true;
-        }
+        NativeBlitPass clear(SceneWorkKind::kClear);
+        clear.label=@"Liberty sky mask clear";
+        clear.Fill(fusion_cloud_mask,NSMakeRange(0,bytes),0);
+        if (!clear.Submit(commands,error)) return false;
+        fusion_cloud_width = targets.width; fusion_cloud_height = targets.height;
+        fusion_cloud_ready = true; fusion_cloud_serial = ++content_serial;
       }
     }
   }
@@ -547,26 +514,29 @@ bool Renderer::State::Draw(const gta4_native::CommandHeader& header,std::span<co
     EndRender();std::string temporal_error;
     const auto exposure=temporal::ExposureForShader(pixel->second.hash);
     if(!exposure||!temporal.SetExposure(commands,sampled_images[exposure->adaptation_stage],
-        std::bit_cast<float>(GuestWord(guest,exposure->exposure_guest_offset)),
-        std::bit_cast<float>(GuestWord(guest,exposure->tone_guest_offset)),temporal_error)){
+        std::bit_cast<float>(input.material.ConstantWord(exposure->exposure_guest_offset)),
+        std::bit_cast<float>(input.material.ConstantWord(exposure->tone_guest_offset)),temporal_error)){
       error=exposure?temporal_error:"temporal composite exposure contract missing";return false;
     }
     const auto stage=composite_contract->scene_stage;
     temporal.composite_shader=pixel->second.hash;temporal.composite_scene_stage=stage;
+    ProbeModernImage(sampled_images[stage],ModernProbeStage::kTemporalInput,pixel->second.hash);
     if(auto reconstructed=temporal.Resolve(commands,sampled_images[stage],temporal_error)){
-      sampled_images[stage]=reconstructed;heaps[0][stage]=reconstructed.gpuResourceID._impl;indirect[indirect_count++]=reconstructed;
+      ProbeModernImage(reconstructed,ModernProbeStage::kTemporalOutput,pixel->second.hash);
+      use_produced_image(stage,reconstructed);
     }else{
       // A failed allocation/encode must not silently expose a jittered scene.
       error="temporal composite output failed: "+temporal_error;return false;
     }
   }
+  id<MTLTexture> diagnostic_composite_input=composite_contract?sampled_images[composite_contract->scene_stage]:nil;
   if (modern.settings().enabled && pipeline->has_pixel && (pipeline->variant & 2u) &&
       SupportsSplitPostFx(pipeline->pixel.hash) && Phase() == RenderPhase::kCompositePostFx) {
     SplitPostFxParameters parameters;
     for (size_t component = 0; component < 4; ++component) {
-      parameters.dof_projection[component] = std::bit_cast<float>(GuestWord(guest, 0x2490 + component * sizeof(uint32_t)));
-      parameters.dof_distance[component] = std::bit_cast<float>(GuestWord(guest, 0x24A0 + component * sizeof(uint32_t)));
-      parameters.dof_blur[component] = std::bit_cast<float>(GuestWord(guest, 0x24B0 + component * sizeof(uint32_t)));
+      parameters.dof_projection[component] = std::bit_cast<float>(input.material.ConstantWord(0x2490 + component * sizeof(uint32_t)));
+      parameters.dof_distance[component] = std::bit_cast<float>(input.material.ConstantWord(0x24A0 + component * sizeof(uint32_t)));
+      parameters.dof_blur[component] = std::bit_cast<float>(input.material.ConstantWord(0x24B0 + component * sizeof(uint32_t)));
     }
     EndRender();
     std::string dof_error;
@@ -574,8 +544,41 @@ bool Renderer::State::Draw(const gta4_native::CommandHeader& header,std::span<co
     auto half_scene = postfx_half_scene && postfx_half_scene->initialized
         ? postfx_half_scene->image : nil;
     if(composite_draw&&temporal.HasSceneOutput()&&temporal_upscale)half_scene=temporal.ResampleHalf(commands,half_scene,dof_error);
+    ProbeModernImage(sampled_images[2],ModernProbeStage::kPostFxInput,pipeline->pixel.hash);
+    DepthOfField::Probe dof_probe;
+    if(ModernShaderGpuProbeEnabled()&&modern_diagnostics.ProbeFrame()) {
+      // Allocation/clear readiness does not prove this frame's title resolve
+      // produced the half-scene. Keep identity and writer evidence with pixels.
+      if(modern_probe_counts[size_t(ModernProbeStage::kDofHalf)]<2) {
+        const auto& half=postfx_half_scene;
+        uint64_t subresource_writer=0;
+        if(half) {
+          const auto write=half->subresource_writes.find(0);
+          if(write!=half->subresource_writes.end())subresource_writer=write->second;
+        }
+        REXLOG_INFO("gta4-modern-exec: backend=metal event=dof-half-lineage trace-frame={} command={} ps={:016X} "
+            "handle={:08X} generation={} initialized={} storage-initialized={} gpu-produced={} content-serial={} "
+            "subresource-writer={} resolve-writer={} resolve-source-generation={} resolve-source-writer={} "
+            "submission={} resolve-recording={} resampled={}",
+            modern_diagnostics.frame(),diagnostic_command,pipeline->pixel.hash,postfx_half_scene_handle,
+            half?half->generation:0,half&&half->initialized,half&&half->storage_initialized,half&&half->gpu_produced,
+            half?half->content_serial:0,subresource_writer,
+            half?half->last_color_resolve.writer:0,half?half->last_color_resolve.key.source_generation:0,
+            half?half->last_color_resolve.key.source_writer:0,submitted,
+            half?half->last_color_resolve.key.recording:0,half&&half_scene!=half->image);
+      }
+      ProbeModernImage(half_scene,ModernProbeStage::kDofHalf,pipeline->pixel.hash,
+          postfx_half_scene_handle,postfx_half_scene?postfx_half_scene->generation:0);
+      ProbeModernImage(sampled_images[1],ModernProbeStage::kDofDepth,pipeline->pixel.hash);
+      ProbeModernImage(sampled_images[0],ModernProbeStage::kDofMask,pipeline->pixel.hash);
+      dof_probe=[&](id<MTLTexture> image,uint32_t pass) {
+        static constexpr ModernProbeStage stages[]={ModernProbeStage::kDofStipple,ModernProbeStage::kDofBokeh,
+            ModernProbeStage::kDofTent,ModernProbeStage::kDofCombine};
+        ProbeModernImage(image,stages[pass],pipeline->pixel.hash);
+      };
+    }
     auto filtered = depth_of_field.Record(context, commands, sampled_images[2], half_scene,
-        sampled_images[1], sampled_images[0], parameters, dof_error);
+        sampled_images[1], sampled_images[0], parameters, dof_error,dof_probe);
     const bool dof_applied = filtered != nil;
     if (trace_postfx) {
       ModernDofTrace trace;
@@ -588,7 +591,17 @@ bool Renderer::State::Draw(const gta4_native::CommandHeader& header,std::span<co
       modern_diagnostics.Dof(trace);
     }
     if (fusion_cloud_ready) {
-      auto sun_parameters = BuildSunShaftParameters(&environment, parameters.dof_projection);
+      SunShaftDiagnostics sun_diagnostics;
+      auto sun_parameters = BuildSunShaftParameters(&environment, parameters.dof_projection,&sun_diagnostics);
+      if(ModernShaderGpuProbeEnabled()&&modern_diagnostics.ProbeFrame()&&
+          modern_probe_counts[size_t(ModernProbeStage::kPostFxOutput)]<2)
+        REXLOG_INFO("gta4-modern-exec: backend=metal event=sun-eligibility trace-frame={} command={} ps={:016X} "
+            "reason={} missing-fields={:016X} environment-seq={} camera-altitude={} authored-intensity={} "
+            "depth-near={} depth-far={} clip-w={} projection-scale={},{}",
+            modern_diagnostics.frame(),diagnostic_command,pipeline->pixel.hash,sun_diagnostics.reason,
+            sun_diagnostics.missing_fields,environment.source_sequence,environment.camera_altitude,
+            environment.sun_shafts_intensity,parameters.dof_projection[0],parameters.dof_projection[1],
+            sun_diagnostics.clip_w,environment.projection_matrix[0],environment.projection_matrix[5]);
       sun_parameters.cloud_mask_address = fusion_cloud_mask.gpuAddress;
       sun_parameters.cloud_width = fusion_cloud_width; sun_parameters.cloud_height = fusion_cloud_height;
       std::string sun_error;
@@ -597,14 +610,15 @@ bool Renderer::State::Draw(const gta4_native::CommandHeader& header,std::span<co
       if (sun_result) filtered = sun_result;
       modern_diagnostics.Sun(pipeline->pixel.hash, sun_parameters, &environment,
           sun_result != nil && sun_parameters.valid,
-          !sun_parameters.valid ? "inactive-sun-or-invalid-environment-projection" :
+          !sun_parameters.valid ? sun_diagnostics.reason :
           sun_result ? "prepass-radial24-radial24-add-recorded" : std::string_view(sun_error));
     } else {
       modern_diagnostics.Sun(pipeline->pixel.hash, {}, &environment, false, "cloud-mask-not-produced-this-frame");
     }
     if (filtered) {
-      heaps[0][2] = filtered.gpuResourceID._impl;
-      indirect[indirect_count++] = filtered;
+      ProbeModernImage(filtered,ModernProbeStage::kPostFxOutput,pipeline->pixel.hash);
+      diagnostic_composite_input=filtered;
+      use_produced_image(2,filtered);
       shared.split_postfx_applied = dof_applied ? 1.0f : 0.0f;
     }
   } else if (trace_postfx) {
@@ -613,7 +627,7 @@ bool Renderer::State::Draw(const gta4_native::CommandHeader& header,std::span<co
         !(pipeline->variant & 2u) ? "replacement-not-selected" : "outside-composite-phase");
   }
   for(uint32_t i=0;i<4;++i) shared.color_output[i]=NativeColorOutput(color_bindings[i].address,targets.color_mask&(1u<<i));
-  shared.booleans=PackNativeShaderBooleans(GuestWord(guest,0x2780),GuestWord(guest,0x2790));
+  shared.booleans=PackNativeShaderBooleans(input.material.vertex_booleans,input.material.pixel_booleans);
   shared.half_pixel_offset_x=1.0f/float(targets.logical_width);
   shared.half_pixel_offset_y=-1.0f/float(targets.logical_height);
   if(scene_policy.primary&&execution_camera_matches)
@@ -662,14 +676,21 @@ bool Renderer::State::Draw(const gta4_native::CommandHeader& header,std::span<co
   temporal::DrawParameters temporal_parameters{};
   temporal_parameters.input_extent={float(targets.width),float(targets.height)};
   if(targets.temporal_jitter)temporal_parameters.jitter_clip={2*temporal.metadata.jitter[0]/targets.width,-2*temporal.metadata.jitter[1]/targets.height};
-  temporal_parameters.ui_mode=temporal_ui_mode;temporal_parameters.reactive=targets.temporal_reactive;
-  ui::metal::UploadSlice previous_vertex,previous_shared;
-  bool standard_motion_depth=temporal::StandardDepthViewport(shared);
+  temporal_parameters.ui_mode=temporal_ui_mode;
+  if(targets.temporal_reactive){
+    // Reactivity is the draw's displayed contribution, not a binary footprint.
+    const auto blend=DecodeNativeBlendControl(fixed.blend_controls[0]);
+    const auto mode=temporal::ClassifyReactiveBlend(IsNativeBlendControlEnabled(fixed.blend_controls[0]),
+        blend.source_color,blend.destination_color,blend.color_operation);
+    temporal_parameters.reactive=uint32_t(mode);temporal_parameters.reactive_scale=temporal::ReactiveScale(mode);
+  }
+  std::shared_ptr<const temporal::GeometrySnapshot> previous_constants;
   if(targets.temporal_motion){
     std::array<uint8_t,4096> captured_vertex{};
-    core::CopyGuestWordsToHost(captured_vertex.data(),guest.data()+0x780,captured_vertex.size());
+    if(input.material.host_constants)std::memcpy(captured_vertex.data(),input.material.vertex_constants.data(),captured_vertex.size());
+    else core::CopyGuestWordsToHost(captured_vertex.data(),input.material.vertex_constants.data(),captured_vertex.size());
     std::array<uint64_t,kVertexStreamCount+3> identities{};
-    for(size_t i=0;i<vertices.size();++i)identities[i]=vertices[i]?resources.CapturedBufferGeneration(GuestWord(guest,12452+i*sizeof(uint32_t))):0;
+    for(size_t i=0;i<vertices.size();++i)identities[i]=vertices[i]?resources.CapturedBufferGeneration(input.geometry.streams[i].handle):0;
     identities[kVertexStreamCount]=source_indexed&&index_buffer?resources.CapturedBufferGeneration(index_buffer):0;
     identities[kVertexStreamCount+1]=uint32_t(base_vertex);identities[kVertexStreamCount+2]=uint64_t(source_first)<<32|source_count;
     bool captured_bindings=!source_indexed||identities[kVertexStreamCount]!=0;
@@ -694,12 +715,13 @@ bool Renderer::State::Draw(const gta4_native::CommandHeader& header,std::span<co
         error="temporal shared-constant history layout changed";return false;
       }
       std::memcpy(&prior_shared,history.previous->shared.data(),sizeof(prior_shared));
-      standard_motion_depth&=temporal::StandardDepthViewport(prior_shared);
-      previous_vertex=Upload(history.previous->vertex,false,error);previous_shared=Upload(history.previous->shared,false,error);
-      if(!previous_vertex||!previous_shared)return false;
+      // Retain the immutable history now; the selected consumer uploads it.
+      previous_constants=history.previous;
       temporal_parameters.valid_history=1;temporal_parameters.previous_jitter_clip=history.previous->jitter_clip;
     }
-    if(history.ambiguous){temporal_parameters.valid_history=0;temporal_parameters.reactive=1;}
+    // Ambiguous identity has no object history; the finalize pass supplies a
+    // marked camera-only estimate rather than discarding the pixel's history.
+    if(history.ambiguous)temporal_parameters.valid_history=0;
     if(!temporal_parameters.valid_history&&temporal.metadata.sequence%60==0&&temporal.diagnostic_missing_motion++<12)
       REXLOG_INFO("gta4-temporal-missing-motion frame={} vs={:016X} ps={:016X} owner={:X} scoped={} drawable={:X} pose={:X} generation={:X} range={:X} reason={}",
         temporal.metadata.sequence,pipeline->vertex.hash,key.pixel_shader,owner,bool(temporal.instance),temporal.drawable,temporal.pose,generation,key.range,
@@ -707,31 +729,42 @@ bool Renderer::State::Draw(const gta4_native::CommandHeader& header,std::span<co
         pipeline->vertex.used_texture_mask?"vertex-texture-history":!generation?"uncaptured-geometry":
         !history.captured?"history-budget":!history.previous?"no-previous-key":"invalid-history");
   }
-  diagnostic_point="draw.constants";
-  auto vertex_constants=Upload(guest.subspan(0x780,0x1000),true,error);
-  // No fragment function can read this bank in a depth-only pipeline. Leave
-  // its dirty observation pending so the next real fragment consumer refreshes.
-  auto pixel_constants=pipeline->has_pixel?Upload(guest.subspan(0x1780,0xE00),true,error):vertex_constants;
+  // Effective banks are captured once, before any replay restores guest memory.
+  // Uploading is exclusively a sealed-scene consumer operation.
+  alignas(16) std::array<uint8_t,0x1000> captured_vertex;
+  alignas(16) std::array<uint8_t,0xE00> captured_pixel{};
+  const auto source_vertex=input.material.vertex_constants;
+  const auto source_pixel=input.material.pixel_constants;
+  if(!input.material.host_constants) {
+    core::CopyGuestWordsToHost(captured_vertex.data(),source_vertex.data(),captured_vertex.size());
+    if(pipeline->has_pixel)core::CopyGuestWordsToHost(captured_pixel.data(),source_pixel.data(),captured_pixel.size());
+  }
+  const std::span<const uint8_t> effective_vertex=input.material.host_constants?source_vertex:std::span<const uint8_t>(captured_vertex);
+  const std::span<const uint8_t> effective_pixel=input.material.host_constants?source_pixel:std::span<const uint8_t>(captured_pixel);
   if(!pipeline->has_pixel)++skipped_pixel_constant_banks;
-  auto shared_constants=Upload(Bytes(shared),false,error);
-  auto heap_upload=Upload(Bytes(heaps),false,error);
-  if(!vertex_constants || !pixel_constants || !shared_constants || !heap_upload) return false;
   std::array<float,6> viewport{};
   bool draw_encoded=false;
   auto encode_draw=[&]() -> bool {
-  diagnostic_point="draw.pipeline-complete";
-  if (!CompletePipeline(*pipeline, error)) return false;
-  FireBeforeDraw(targets,fixed,*pipeline,guest,type,count,base_vertex);
+  std::shared_ptr<ScenePacket> scene_packet;
+  // The record owns a declarative pipeline request. Metal preparation starts
+  // only after the scene consumer receives a sealed publication.
+  const bool probe_fog=pipeline->has_pixel&&ClassifyModernShader(pipeline->pixel.hash)==ModernShaderFamily::kFog;
+  if(probe_fog&&targets.colors[0])ProbeModernImage(targets.colors[0]->image,ModernProbeStage::kFogBefore,
+      pipeline->pixel.hash,targets.colors[0]->descriptor.handle,targets.colors[0]->generation);
+  if(composite_contract)ProbeModernImage(diagnostic_composite_input,ModernProbeStage::kCompositeInput,pipeline->pixel.hash);
+  FireBeforeDraw(targets,fixed,*pipeline,input,type,count,base_vertex);
   if (fire_active) for (uint32_t stage=0; stage<sampled_images.size(); ++stage) {
     if (!sampled_images[stage]) continue;
-    const auto handle=GuestWord(guest,0x30F8+stage*sizeof(uint32_t));
+    const auto handle=input.material.Bindings()[stage].handle;
     FireInspect(sampled_images[stage],fmt::format("input-stage{}",stage),handle,fire_draw);
     if (FireDetailed()) FireSnapshot(sampled_images[stage],fmt::format("detail-input{}",stage),handle);
   }
-  if(!BeginRender(targets,error)) return false;
   const bool trace_sky=modern_diagnostics.Sky(pipeline->vertex.hash,
       pipeline->has_pixel?pipeline->pixel.hash:0,targets.samples,pipeline->variant,
       targets.colors[0]?targets.colors[0]->descriptor.handle:0);
+  if (!scene_failure.empty()) { error=scene_failure; return false; }
+  // Diagnostic readers are explicit consumers, not alternate primitive encoders.
+  if ((fire_active || trace_sky) && !scene_renderer.Boundary(scene::Boundary::kReadback,error)) return false;
   std::shared_ptr<ModernSkyProbe::Capture> sky_capture;
   if(trace_sky) {
     const auto c=targets.colors[0];
@@ -760,96 +793,248 @@ bool Renderer::State::Draw(const gta4_native::CommandHeader& header,std::span<co
         shared.modern_effects.azimuth_color_height[0],shared.modern_effects.azimuth_color_height[1],
         shared.modern_effects.azimuth_color_height[2],shared.modern_effects.azimuth_color_height[3],
         shared.modern_effects.cloud_mask_address!=0);
-    const auto constants=[&](const char* bank,const ui::metal::UploadSlice& slice,size_t first,size_t end){
-      const auto* values=static_cast<const std::array<float,4>*>(slice.data);
+    const auto constants=[&](const char* bank,const auto& bytes,size_t first,size_t end){
+      const auto* values=reinterpret_cast<const std::array<float,4>*>(bytes.data());
       for(size_t i=first;i<end;++i){const auto& v=values[i];
         REXLOG_INFO("gta4-modern-exec: backend=metal event=sky-constant command={} bank={} register={} "
             "value={},{},{},{} finite={}",diagnostic_command,bank,i,v[0],v[1],v[2],v[3],
             std::all_of(v.begin(),v.end(),[](float x){return std::isfinite(x);}));
       }
     };
-    constants("vertex",vertex_constants,0,12); constants("vertex",vertex_constants,64,76);
-    constants("pixel",pixel_constants,64,91);
+    constants("vertex",captured_vertex,0,12); constants("vertex",captured_vertex,64,76);
+    constants("pixel",captured_pixel,64,91);
     for(uint32_t stage=0;stage<sampled_images.size();++stage)if(used&(1u<<stage)){
       const auto image=sampled_images[stage];
       REXLOG_INFO("gta4-modern-exec: backend=metal event=sky-texture command={} stage={} handle={:08X} "
-          "bound={} extent={}x{} format={}",diagnostic_command,stage,GuestWord(guest,0x30F8+stage*sizeof(uint32_t)),
+          "bound={} extent={}x{} format={}",diagnostic_command,stage,input.material.Bindings()[stage].handle,
           bool(image),image.width,image.height,uint32_t(image.pixelFormat));
     }
     if(ModernShaderGpuProbeEnabled() && c){
       EndRender(); std::string probe_error;
       sky_capture=sky_probe.Start(this->context->device,commands,c->image,context,probe_error);
-      if(sky_capture)sky_visibility=sky_capture->visibility;
-      else REXLOG_ERROR("gta4-modern-exec: backend=metal event=sky-probe-unavailable {} reason={}",context,probe_error);
-      if(!BeginRender(targets,error))return false;
+      if(!sky_capture) REXLOG_ERROR("gta4-modern-exec: backend=metal event=sky-probe-unavailable {} reason={}",context,probe_error);
     }
   }
   diagnostic_point="draw.encode";
-  bindings.Pipeline(render,pipeline->state); bindings.Depth(render,depth_state);
-  bindings.Vertex(render,default_vertex,0,30);
-  for(size_t i=0;i<vertices.size();++i) if(vertices[i]) bindings.Vertex(render,vertices[i],offsets[i],9+i);
-  std::array<NSUInteger,5> argument_offsets{};
-  for(size_t i=0;i<argument_offsets.size();++i) argument_offsets[i]=heap_upload.offset+i*sizeof(heaps[0]);
-  bindings.Arguments(render,heap_upload.buffer,argument_offsets);
-  const std::array<uint64_t,3> push{vertex_constants.gpu_address,
-      pixel_constants.gpu_address,shared_constants.gpu_address};
-  bindings.Push(render,push);
-  if(pipeline->temporal_variant){
-    const std::array<uint64_t,3> prior{previous_vertex?previous_vertex.gpu_address:push[0],push[1],previous_shared?previous_shared.gpu_address:push[2]};
-    [render setVertexBytes:&temporal_parameters length:sizeof(temporal_parameters) atIndex:6];
-    [render setFragmentBytes:&temporal_parameters length:sizeof(temporal_parameters) atIndex:6];
-    [render setVertexBytes:prior.data() length:sizeof(prior) atIndex:7];
-    if(previous_vertex){const std::array<id<MTLResource>,2> r{previous_vertex.buffer,previous_shared.buffer};bindings.ReadResources(render,r.data(),r.size());}
-  }
-  bindings.ReadResources(render,indirect.data(),indirect_count);
-  if (shared.modern_effects.cloud_mask_address)
-    [render useResource:fusion_cloud_mask usage:MTLResourceUsageWrite stages:MTLRenderStageFragment];
-  if (shared.modern_effects.tone_lut_address) {
-    const id<MTLResource> lut_resource = fusion_tone_lut;
-    bindings.ReadResources(render, &lut_resource, 1);
-  }
-  const std::array<id<MTLResource>,3> constant_resources{vertex_constants.buffer,pixel_constants.buffer,shared_constants.buffer};
-  bindings.ReadResources(render,constant_resources.data(),constant_resources.size());
   const auto cull=DecodeNativeCullRasterState(fixed.cull_mode);
   if(!cull.valid() || !fixed.depth_bias_representable) {error="Unsupported raster or depth bias state"; return false;}
-  bindings.Cull(render,cull.cull_face==NativeCullFace::kFront?MTLCullModeFront:cull.cull_face==NativeCullFace::kBack?MTLCullModeBack:MTLCullModeNone);
-  bindings.Winding(render,cull.front_face_clockwise?MTLWindingClockwise:MTLWindingCounterClockwise);
-  bindings.Fill(render,fixed.polygon_mode==uint32_t(NativePolygonMode::kLine)?MTLTriangleFillModeLines:MTLTriangleFillModeFill);
   const bool depth_clamp=ShouldEnableNativeDepthClampForDraw(fixed.depth_clamp_enable,Phase()==RenderPhase::kLightSetup,
       {fixed.depth_enable,fixed.depth_write_enable,fixed.stencil_enable,fixed.two_sided_stencil,fixed.cull_mode,
        bool(targets.color_mask & requested_colors),fixed.stencil_depth_fail,fixed.stencil_pass,fixed.stencil_write_mask,
        fixed.ccw_stencil_depth_fail,fixed.ccw_stencil_pass,fixed.back_stencil_write_mask});
-  bindings.Clip(render,depth_clamp?MTLDepthClipModeClamp:MTLDepthClipModeClip);
-  bindings.Stencil(render,fixed.stencil_reference,fixed.two_sided_stencil?fixed.back_stencil_reference:fixed.stencil_reference);
-  bindings.Blend(render,fixed.blend_constants[0],fixed.blend_constants[1],fixed.blend_constants[2],fixed.blend_constants[3]);
   const float scale_x=float(targets.width)/targets.logical_width,scale_y=float(targets.height)/targets.logical_height;
   for(size_t i=0;i<viewport.size();++i) {viewport[i]=std::bit_cast<float>(fixed.viewport_bits[i]); if(!std::isfinite(viewport[i])) {error="Nonfinite viewport"; return false;}}
   if(viewport[2]<=0 || viewport[3]<=0) return true;
-  bindings.Viewport(render,MTLViewport{viewport[0]*scale_x,viewport[1]*scale_y,viewport[2]*scale_x,viewport[3]*scale_y,
-      std::clamp(double(viewport[4]),0.0,1.0),std::clamp(double(viewport[5]),0.0,1.0)});
   const uint32_t left=uint32_t(std::floor(std::clamp(fixed.scissor[0],0,int(targets.logical_width))*scale_x));
   const uint32_t top=uint32_t(std::floor(std::clamp(fixed.scissor[1],0,int(targets.logical_height))*scale_y));
   const uint32_t right=std::min(targets.width,uint32_t(std::ceil(std::clamp(fixed.scissor[2],0,int(targets.logical_width))*scale_x)));
   const uint32_t bottom=std::min(targets.height,uint32_t(std::ceil(std::clamp(fixed.scissor[3],0,int(targets.logical_height))*scale_y)));
   if(right<=left || bottom<=top) return true;
-  bindings.Scissor(render,MTLScissorRect{left,top,right-left,bottom-top});
-  bindings.Bias(render,fixed.depth_bias_enable?std::bit_cast<float>(fixed.depth_bias_bits):0,
-      fixed.depth_bias_enable?std::bit_cast<float>(fixed.slope_scaled_depth_bias_bits)*std::max(scale_x,scale_y):0,0);
-  if (fire_active) [render pushDebugGroup:[NSString stringWithFormat:@"Rail trace capture %llu draw %llu event %llu material %08x",
-      fire_capture,fire_draw,fire_context.event,fire_context.material]];
-  if(sky_capture)[render setVisibilityResultMode:MTLVisibilityResultModeCounting offset:0];
-  if(indexed) [render drawIndexedPrimitives:primitive indexCount:count indexType:index32?MTLIndexTypeUInt32:MTLIndexTypeUInt16
-      indexBuffer:indices indexBufferOffset:index_offset instanceCount:1 baseVertex:base_vertex baseInstance:0];
-  else [render drawPrimitives:primitive vertexStart:first vertexCount:count];
-  draw_encoded=true;
-  if (fire_active) [render popDebugGroup];
+  {
+    SceneDraw capture;
+    capture.pipeline_request = pipeline->request; capture.depth_request = depth_state;
+    capture.context = scene_context; capture.origin = execution_origin; capture.device = guest_device;
+    capture.profile=profile_enabled; capture.cache_state=cache_encoder_state;
+    capture.profile_key={pipeline->vertex.hash,pipeline->has_pixel?pipeline->pixel.hash:0,
+        pipeline->variant,uint32_t(Phase()),targets.samples};
+    capture.visibility=sky_capture?sky_capture->visibility:nil;
+    if (fire_active) capture.debug_label=fmt::format("Rail capture {} draw {} event {} material {:08X}",
+        fire_capture,fire_draw,fire_context.event,fire_context.material);
+    capture.pass_kind=scene_context.model?scene::PassKind::kGeometry:scene::PassKind::kProcedural;
+    if (input.dispatch.kind == scene::PassSource::kLoading || input.dispatch.kind == scene::PassSource::kSolidHud ||
+        input.dispatch.kind == scene::PassSource::kTexturedHud)
+      capture.pass_kind=scene::PassKind::kUi;
+    else if (input.dispatch.kind == scene::PassSource::kPostProcess || composite_draw || composite_contract || stock_composite_filter || Phase()==RenderPhase::kCompositePostFx)
+      capture.pass_kind=scene::PassKind::kPostProcess;
+    else if (Phase()==RenderPhase::kLightSetup || Phase()==RenderPhase::kLightDraw || Phase()==RenderPhase::kLightsToScreen)
+      capture.pass_kind=scene::PassKind::kLighting;
+    else if (targets.temporal_ui || Phase()==RenderPhase::kRadarMap) capture.pass_kind=scene::PassKind::kUi;
+    else if(execution_origin.attributed()) switch(execution_origin.retail_phase) {
+      case 1: capture.pass_kind=scene::PassKind::kLighting; break;
+      case 21: capture.pass_kind=scene::PassKind::kShadow; break;
+      case 17: case 19: case 20: case 36: capture.pass_kind=scene::PassKind::kReflection; break;
+      case 16: capture.pass_kind=scene::PassKind::kWater; break;
+      case 2: case 13: case 24: capture.pass_kind=scene::PassKind::kUi; break;
+      default: break;
+    }
+    capture.occurrence = ++scene_occurrence; capture.declaration = &vdecl->second;
+    capture.commands = commands; capture.submission_serial = submitted + 1;
+    capture.vertex_shader = pipeline->vertex.hash;
+    capture.pixel_shader = pipeline->has_pixel ? pipeline->pixel.hash : 0;
+    capture.shader_variant = pipeline->variant; capture.temporal_variant = pipeline->temporal_variant;
+    capture.guest_primitive = type;
+    switch (primitive) {
+      case MTLPrimitiveTypePoint: capture.topology = scene::Topology::kPoint; break;
+      case MTLPrimitiveTypeLine: capture.topology = scene::Topology::kLine; break;
+      case MTLPrimitiveTypeLineStrip: capture.topology = scene::Topology::kLineStrip; break;
+      case MTLPrimitiveTypeTriangle: capture.topology = scene::Topology::kTriangle; break;
+      case MTLPrimitiveTypeTriangleStrip: capture.topology = scene::Topology::kTriangleStrip; break;
+    }
+    capture.first = first; capture.count = count;
+    capture.base_vertex = base_vertex; capture.indexed = indexed; capture.index32 = index32;
+    capture.vertices = vertices; capture.offsets = offsets; capture.strides = pipeline->strides;
+    if (up) capture.strides[0] = up_stride;
+    capture.owned_vertex_bytes = scene_up_bytes;
+    capture.owned_index_bytes = {reinterpret_cast<const uint8_t*>(converted_indices.data()),
+        converted_indices.size()*sizeof(uint32_t)};
+    for (size_t i = 0; i < vertices.size(); ++i) if (vertices[i] && !up) {
+      capture.vertex_handles[i] = input.geometry.streams[i].handle;
+      capture.vertex_generations[i] = resources.CapturedBufferGeneration(capture.vertex_handles[i]);
+    }
+    capture.indices = indices; capture.index_offset = index_offset; capture.index_handle = index_buffer;
+    capture.index_generation = source_indexed ? resources.CapturedBufferGeneration(index_buffer) : 0;
+
+    capture.textures = scene_textures; capture.fallbacks = fallback_textures; capture.fallback_sampler = fallback_sampler;
+    capture.colors = targets.colors; capture.depth = targets.depth; capture.fixed = fixed;
+    if (targets.temporal_motion || targets.temporal_reactive) {
+      capture.auxiliary_colors[0] = temporal.inputs.motion;
+      capture.auxiliary_colors[1] = temporal.inputs.reactive;
+    }
+    if (targets.temporal_motion) capture.auxiliary_colors[2] = temporal.inputs.previous_depth;
+    if (targets.temporal_ui) { capture.auxiliary_colors[2] = temporal.ui_add; capture.auxiliary_colors[3] = temporal.ui_transmit; }
+    capture.temporal_motion = targets.temporal_motion; capture.temporal_reactive = targets.temporal_reactive;
+    capture.temporal_ui = targets.temporal_ui; capture.temporal_jitter = targets.temporal_jitter;
+    capture.default_vertex = default_vertex; capture.heaps = heaps;
+    capture.viewport = {viewport[0]*scale_x, viewport[1]*scale_y, viewport[2]*scale_x, viewport[3]*scale_y,
+        std::clamp(double(viewport[4]),0.0,1.0), std::clamp(double(viewport[5]),0.0,1.0)};
+    capture.scissor_bounds = {left, top, right, bottom}; capture.depth_clamp = depth_clamp;
+    capture.depth_bias = {fixed.depth_bias_enable ? std::bit_cast<float>(fixed.depth_bias_bits) : 0,
+        fixed.depth_bias_enable ? std::bit_cast<float>(fixed.slope_scaled_depth_bias_bits)*std::max(scale_x,scale_y) : 0, 0};
+    capture.vertex_constants=effective_vertex;
+    if(pipeline->has_pixel) capture.pixel_constants=effective_pixel;
+    capture.shared_constants=Bytes(shared);
+    if (pipeline->temporal_variant) {
+      capture.previous_vertex=previous_constants
+          ?std::span<const uint8_t>(previous_constants->vertex):capture.vertex_constants;
+      capture.previous_shared=previous_constants
+          ?std::span<const uint8_t>(previous_constants->shared):capture.shared_constants;
+      capture.temporal_parameters=Bytes(temporal_parameters);
+    }
+    capture.color_mask = requested_colors; capture.width = targets.width; capture.height = targets.height;
+    capture.logical_width = targets.logical_width; capture.logical_height = targets.logical_height;
+    capture.samples = targets.samples;
+    capture.primary_gbuffer = registered_primary && execution_camera_matches && temporal.main_view;
+    capture.opaque = !scene_blending && !fixed.alpha_test_enable && !fixed.alpha_to_mask_enable &&
+        !fixed.stencil_enable && fixed.depth_enable && fixed.depth_write_enable &&
+        !pipeline->pixel.writes_depth && !pipeline->pixel.coverage_output;
+    capture.tone_lut = shared.modern_effects.tone_lut_address ? fusion_tone_lut : nil;
+    if (shared.modern_effects.cloud_mask_address) {
+      capture.external_shader_address = !fusion_cloud_mask ||
+          fusion_cloud_mask.gpuAddress != shared.modern_effects.cloud_mask_address;
+      capture.storage_buffers[0]={fusion_cloud_mask,fusion_cloud_serial,true};
+    }
+    std::array<id<MTLTexture>,4> auxiliary=capture.auxiliary_colors;
+    const uint32_t draw_depth = (fixed.depth_enable && fixed.depth_write_enable ? kContentDepth : 0) |
+        (fixed.stencil_enable && (fixed.stencil_write_mask || fixed.back_stencil_write_mask) ? kContentStencil : 0);
+    uint32_t written_colors=0,written_depth=0,auxiliary_mask=0;
+    std::optional<uint64_t> publication_serial;
+    // Lean path (scene_lean.mm): a draw that needs no owned snapshot is
+    // recorded directly. Ineligible draws and any refusal continue unchanged
+    // through the owned scene path below. Forward-fog shaders (284 hashes,
+    // incl. every reflection-pass world draw) only need the owned path while a
+    // modern GPU probe frame samples their output (ProbeModernImage is a no-op
+    // otherwise), so they are gated on an active probe, not on the family.
+    const bool probing_fog = probe_fog && gta4_native::ModernShaderGpuProbeEnabled() &&
+        modern_diagnostics.ProbeFrame();
+    if (!probing_fog && !composite_contract && !fire_active && !sky_capture) {
+      const auto lean = RecordLeanDraw(input, capture, requested_colors, draw_depth, targets, error);
+      if (lean == LeanResult::kFailed) return false;
+      if (lean == LeanResult::kRecorded) {
+        frame_geometry += capture.pass_kind == scene::PassKind::kGeometry;
+        draw_encoded = true;
+        return true;
+      }
+    } else {
+      // Owned-path reasons, reported with the gta4-level1-lean statistics.
+      auto& gate = GlobalLeanStatistics();
+      gate.gated[0].fetch_add(probing_fog, std::memory_order_relaxed);
+      gate.gated[1].fetch_add(bool(composite_contract), std::memory_order_relaxed);
+      gate.gated[2].fetch_add(fire_active, std::memory_order_relaxed);
+      gate.gated[3].fetch_add(bool(sky_capture), std::memory_order_relaxed);
+    }
+    // At most one CPU-prefix drain and one completion-driven reclaim. A quota
+    // too small for one draw still fails without retrying unchanged work forever.
+    for (unsigned attempt=0;attempt<3;++attempt) {
+      capture.commands=commands; capture.submission_serial=submitted+1;
+      scene_packet=scene_capture.Capture(context->device,capture,SceneCaptureMode::kOrderedSubmission);
+      auto admission=SceneAdmission::kRejected;
+      if (scene_packet) {
+        written_colors=requested_colors; written_depth=draw_depth; auxiliary_mask=0;
+        for(size_t i=0;i<targets.colors.size();++i)
+          if(targets.colors[i] && scene_packet->pass_actions.colors[i]==MTLLoadActionClear)
+            written_colors |= uint32_t{1}<<i;
+        if(targets.depth) {
+          if(scene_packet->pass_actions.depth==MTLLoadActionClear) written_depth |= kContentDepth;
+          if(scene_packet->pass_actions.stencil==MTLLoadActionClear) written_depth |= kContentStencil;
+        }
+        for(size_t i=0;i<auxiliary.size();++i) if(auxiliary[i]) {
+          auto* version=SceneAuxiliary(auxiliary[i]);
+          if(!version) {error="Scene auxiliary version capacity exceeded";return false;}
+          scene_packet->auxiliary_colors[i].before_serial=version->serial;
+          auxiliary_mask |= uint32_t{1}<<i;
+        }
+        publication_serial=scene::PlanOutputVersions(*scene_packet,content_serial,written_colors,
+            bool(targets.depth&&written_depth),auxiliary_mask);
+        if(!publication_serial) {error="Scene output versions cannot be published";return false;}
+        admission=scene_renderer.Queue(*scene_packet,commands,frame->uploads,error);
+      } else {
+        const auto reason=scene_capture.last_failure();
+        error=fmt::format("Scene capture failed: {}",scene::RejectionName(reason));
+        if(reason==scene::Rejection::kBudget || reason==scene::Rejection::kAllocation)
+          admission=SceneAdmission::kCapacity;
+      }
+      if(admission==SceneAdmission::kAccepted) break;
+      if(admission!=SceneAdmission::kCapacity || attempt==2) return false;
+      // Retry only the still-unowned occurrence. Already admitted records keep
+      // their completion owners and can never be replayed by this recovery.
+      scene_packet.reset();
+      scene_capture.RetireObservations();
+      if (!attempt) {
+        // First reclaim CPU descriptions without waiting for the GPU.
+        if (!ConsumeScene(ScenePublicationPoint::kPressure,0,error)) return false;
+        if (!scene_renderer.CollectCompleted(error)) return false;
+      } else {
+        // Physical-owner metadata can fill before the receipt count does.
+        // CPU draining cannot free those live completion leases. Submit their
+        // real work and reclaim completed owners once, then recapture against
+        // the new command buffer. No larger quota or discarded draw is needed.
+        if (!scene_renderer.statistics().graph.retained) return false;
+        ++scene_pressure_waits;
+        if (!Flush(true,error) || !Begin(error)) return false;
+      }
+    }
+    if(!scene_packet || !publication_serial) {error="Scene admission did not transfer ownership";return false;}
+    frame_geometry += capture.pass_kind == scene::PassKind::kGeometry;
+    scene_packet->native_owned=true;
+    for(size_t i=0;i<targets.colors.size();++i) if(const auto& color=targets.colors[i]) {
+      if(written_colors&(uint32_t{1}<<i)) color->content_mask|=kContentColor;
+      color->content_serial=scene_packet->colors[i].after_serial;
+      color->initialized=true; ConsumePendingClear(color);
+    }
+    if(targets.depth) {
+      targets.depth->content_mask|=written_depth;
+      targets.depth->content_serial=scene_packet->depth.after_serial;
+      targets.depth->initialized=true; ConsumePendingClear(targets.depth);
+    }
+    for(size_t i=0;i<auxiliary.size();++i) if(auxiliary[i])
+      SceneAuxiliary(auxiliary[i])->serial=scene_packet->auxiliary_colors[i].after_serial;
+    if(capture.storage_buffers[0].buffer) fusion_cloud_serial=scene_packet->storage_buffers[0].after_serial;
+    content_serial=*publication_serial; active_targets=targets;
+    draw_encoded=true;
+    scene_capture.Publish(std::move(scene_packet));
+  }
+  if(fire_active || sky_capture) {
+    if(!scene_renderer.Boundary(scene::Boundary::kReadback,error)) return false;
+  }
   if(sky_capture){
-    [render setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
-    sky_capture->queried=true; EndRender(); sky_visibility=nil;
+    sky_capture->queried=true;
     std::string probe_error;
     if(!sky_probe.Finish(commands,targets.colors[0]->image,sky_capture,probe_error))
       REXLOG_ERROR("gta4-modern-exec: backend=metal event=sky-probe-unavailable {} reason={}",sky_capture->context,probe_error);
   }
+  if(targets.colors[0]&&(probe_fog||composite_contract))ProbeModernImage(targets.colors[0]->image,
+      probe_fog?ModernProbeStage::kFogAfter:ModernProbeStage::kCompositeAfter,
+      pipeline->pixel.hash,targets.colors[0]->descriptor.handle,targets.colors[0]->generation);
   return true;
   };
   if(stock_composite_filter){
@@ -865,27 +1050,26 @@ bool Renderer::State::Draw(const gta4_native::CommandHeader& header,std::span<co
     }
     auto filtered=temporal.FilterComposite(error);if(!filtered)return false;
     const auto original_targets=targets;auto* original_pipeline=pipeline;
-    const auto original_shared=shared;const auto original_shared_constants=shared_constants;
+    const auto original_shared=shared;
     const auto original_depth_state=depth_state;
     const auto original_fixed=fixed;
     const auto restore=[&]{
       targets=original_targets;pipeline=original_pipeline;shared=original_shared;
-      shared_constants=original_shared_constants;depth_state=original_depth_state;fixed=original_fixed;
+      depth_state=original_depth_state;fixed=original_fixed;
     };
     targets={};targets.colors[0]=filtered;targets.color_mask=1;targets.samples=1;
     targets.width=temporal.config.input_width;targets.height=temporal.config.input_height;
     targets.logical_width=original_targets.logical_width;targets.logical_height=original_targets.logical_height;
     fixed=temporal::LinearCompositeState(original_fixed);
     pipeline=DrawPipeline(targets,fixed,vdecl->second,up,up_stride,error);
-    depth_state=DepthState(fixed,false,error);
+    depth_state=DescribeDepthState(fixed,false,error);
     if(!pipeline||!depth_state){restore();return false;}
     shared.split_postfx_applied=1.0f;
     shared.color_output={};  // Scratch HDR has identity scale and no guest clamp.
     shared.alpha_to_mask=0;
     shared.fragment_coordinate_scale_x=float(targets.logical_width)/targets.width;
     shared.fragment_coordinate_scale_y=float(targets.logical_height)/targets.height;
-    shared_constants=Upload(Bytes(shared),false,error);
-    if(!shared_constants||!encode_draw()){EndRender();restore();return false;}
+    if(!encode_draw()){EndRender();restore();return false;}
     EndRender();
     const bool filter_encoded=draw_encoded;
     restore();draw_encoded=false;
@@ -894,18 +1078,17 @@ bool Renderer::State::Draw(const gta4_native::CommandHeader& header,std::span<co
     if(!filter_encoded)return true;
     const auto exposure=temporal::ExposureForShader(pixel->second.hash);
     if(!exposure||!temporal.SetExposure(commands,sampled_images[exposure->adaptation_stage],
-        std::bit_cast<float>(GuestWord(guest,exposure->exposure_guest_offset)),
-        std::bit_cast<float>(GuestWord(guest,exposure->tone_guest_offset)),error))return false;
+        std::bit_cast<float>(input.material.ConstantWord(exposure->exposure_guest_offset)),
+        std::bit_cast<float>(input.material.ConstantWord(exposure->tone_guest_offset)),error))return false;
     temporal.composite_shader=pixel->second.hash;temporal.composite_scene_stage=stage;
+    ProbeModernImage(filtered->image,ModernProbeStage::kTemporalInput,pixel->second.hash);
     auto reconstructed=temporal.Resolve(commands,filtered->image,error);
     if(!reconstructed)return false;
-    sampled_images[stage]=reconstructed;
-    heaps[0][stage]=reconstructed.gpuResourceID._impl;
-    indirect[indirect_count++]=reconstructed;
+    ProbeModernImage(reconstructed,ModernProbeStage::kTemporalOutput,pixel->second.hash);
+    diagnostic_composite_input=reconstructed;
+    use_produced_image(stage,reconstructed);
     shared.split_postfx_applied=2.0f;
-    shared_constants=Upload(Bytes(shared),false,error);
-    heap_upload=Upload(Bytes(heaps),false,error);
-    if(!shared_constants||!heap_upload)return false;
+
     ++temporal.filtered_composites;
     if(temporal.filtered_composites<=4||temporal.metadata.sequence%60==0)
       REXLOG_INFO("gta4-metal-temporal-composite frame={} shader={:016X} scene-stage={} filter=stock-f6 input={}x{} filtered={}x{} output={}x{} resolved={} spatial-fallback={} jittered={}",
@@ -916,23 +1099,50 @@ bool Renderer::State::Draw(const gta4_native::CommandHeader& header,std::span<co
   if(!draw_encoded)return true;
   temporal::CommitPrimaryJitter(draw_encoded,scene_policy.primary,execution_camera_matches,
       temporal.metadata.jitter_applied,temporal.jitter_decided,temporal.jitter_eligible);
-  if(temporal.jitter_decided&&!temporal.jitter_eligible)temporal.metadata.jitter_applied=false;
+  // Once the scene has been resolved, its frame metadata is final: a later
+  // HUD/postfx draw must not undo the resolved zero-jitter description.
+  if(temporal.jitter_decided&&!temporal.jitter_eligible&&!temporal.HasSceneOutput())
+    temporal.metadata.jitter_applied=false;
   if(draw_encoded&&targets.temporal_jitter)++temporal.jittered_draws;
   if(draw_encoded&&targets.temporal_motion){++temporal.world_draws;if(temporal_parameters.valid_history)++temporal.history_draws;temporal.depth_source=targets.depth;temporal.depth_captured=false;}
   if(draw_encoded&&temporal.active&&!temporal.HasSceneOutput()&&fixed.depth_enable&&fixed.depth_write_enable&&
       targets.depth&&targets.depth==temporal.depth_source)temporal.depth_captured=false;
-  // AA's reactive color mask is not geometric invalidity. Ordinary alpha
-  // layers keep the opaque vectors below them, as does a known infinite sky.
-  // A motion-writing draw with no history writes previous_depth=-1 only for
-  // its visible pixels; an occluded draw must not veto the whole frame.
-  const bool preserves_scene_motion=targets.temporal_reactive&&!(fixed.depth_enable&&fixed.depth_write_enable)&&
-      (scene_blending||(pipeline->has_pixel&&IsFusionSkyShader(pipeline->pixel.hash)));
+  // AA's reactive color mask is not geometric invalidity. Translucent and
+  // unblended no-depth-write world layers keep the vectors of the surface
+  // below them. A motion-writing draw without object history (or with a
+  // nonstandard depth viewport) writes previous_depth=-1 for its visible
+  // pixels, which the finalize pass completes per pixel; it never vetoes the
+  // frame. Only scene writes whose motion nothing describes do.
+  // A scene-geometry draw that does not write depth cannot change which
+  // surface a pixel's motion describes: it keeps the vectors beneath it, and
+  // over clear depth those are the exact environment reprojection. This
+  // covers the sky/environment pass, which the title renders through the
+  // same camera in a Y-up basis with a near-infinite far plane, so it never
+  // matches the adopted Z-up execution camera.
+  const bool writes_depth=fixed.depth_enable&&fixed.depth_write_enable;
+  const bool preserves_scene_motion=!writes_depth&&
+      (targets.temporal_reactive||temporal.execution_scene_geometry);
   if(draw_encoded&&scene_policy.motion_relevant&&(requested_colors||(fixed.depth_enable&&fixed.depth_write_enable))&&
-      ((!targets.temporal_motion&&!preserves_scene_motion)||
-       (targets.temporal_motion&&(!standard_motion_depth||!targets.temporal_jitter)))){
+      !targets.temporal_motion&&!preserves_scene_motion){
     temporal.motion_coverage_complete=false;
-    if(temporal.generation_skip_reason.empty())temporal.generation_skip_reason=
-        !standard_motion_depth?"nonstandard current/previous depth viewport":"scene geometry has incomplete motion history";
+    if(temporal.motion_veto_reason.empty()){
+      // Camera evidence for why a scene-sized draw is not world geometry.
+      const auto& a=temporal.actual_projection;const auto& e=temporal.execution_projection;
+      const auto& ai=temporal.actual_inverse;const auto& ei=temporal.execution_inverse;
+      temporal.motion_veto_reason=fmt::format(
+          "{} vs={:016X} ps={:016X} stage={} role={} camera-valid={} camera-match={} adopted={} "
+          "attributed={} scene-geometry={} screen={} depth-write={} "
+          "p(actual)={:.5g},{:.5g},{:.5g},{:.5g} p(draw)={:.5g},{:.5g},{:.5g},{:.5g} "
+          "eye(actual)={:.4g},{:.4g},{:.4g} eye(draw)={:.4g},{:.4g},{:.4g}",
+          targets.temporal_reactive?"translucent scene draw replaced depth without motion":
+                                    "unclassified scene draw has no motion contract",
+          pipeline->vertex.hash,pipeline->has_pixel?pipeline->pixel.hash:0,
+          uint32_t(lighting.stage),uint32_t(lighting.role),temporal.execution_camera_valid,
+          execution_camera_matches,temporal.adopted_camera,temporal.execution_attributed,
+          temporal.execution_scene_geometry,temporal.execution_screen_space,
+          bool(fixed.depth_enable&&fixed.depth_write_enable),
+          a[0],a[5],a[10],a[14],e[0],e[5],e[10],e[14],ai[12],ai[13],ai[14],ei[12],ei[13],ei[14]);
+    }
   }
   if(draw_encoded&&temporal.active&&final_composite_execution&&temporal_extent&&(requested_colors&1u)&&targets.colors[0])
     temporal.executed_composite_source=targets.colors[0];
@@ -942,18 +1152,18 @@ bool Renderer::State::Draw(const gta4_native::CommandHeader& header,std::span<co
     temporal.composite_source=targets.colors[0];
     const auto original_targets=targets;auto* original_pipeline=pipeline;
     const auto original_depth_state=depth_state;
-    const auto original_shared=shared;const auto original_shared_constants=shared_constants;
+    const auto original_shared=shared;
     if(temporal.config.output_width!=targets.width||temporal.config.output_height!=targets.height){
       EndRender();auto high=temporal.HighComposite(targets.colors[0]->image.pixelFormat,error);if(!high)return false;
       targets={};targets.colors[0]=high;targets.color_mask=1;targets.samples=1;targets.width=temporal.config.output_width;targets.height=temporal.config.output_height;
       targets.logical_width=original_targets.logical_width;targets.logical_height=original_targets.logical_height;
       pipeline=DrawPipeline(targets,fixed,vdecl->second,up,up_stride,error);if(!pipeline)return false;
-      depth_state=DepthState(fixed,false,error);if(!depth_state)return false;
+      depth_state=DescribeDepthState(fixed,false,error);if(!depth_state)return false;
       shared.fragment_coordinate_scale_x=float(targets.logical_width)/targets.width;shared.fragment_coordinate_scale_y=float(targets.logical_height)/targets.height;
-      shared_constants=Upload(Bytes(shared),false,error);if(!shared_constants||!encode_draw())return false;
+      if(!encode_draw())return false;
       EndRender();if(!temporal.AfterComposite(commands,high->image,error))return false;
       targets=original_targets;pipeline=original_pipeline;depth_state=original_depth_state;
-      shared=original_shared;shared_constants=original_shared_constants;
+      shared=original_shared;
     }else{
       auto image=targets.colors[0]->image;EndRender();if(!temporal.AfterComposite(commands,image,error))return false;
     }
@@ -968,20 +1178,6 @@ bool Renderer::State::Draw(const gta4_native::CommandHeader& header,std::span<co
         bool(pipeline->variant & 1u), bool(pipeline->variant & 2u),
         shared.modern_effects.tone_lut_address != 0, shared.split_postfx_applied != 0, &environment});
     if (cloud_draw) modern_diagnostics.Cloud(pipeline->pixel.hash, fusion_cloud_ready, targets.width, targets.height);
-  }
-  if(profile_enabled) scope_profile.Draw({pipeline->vertex.hash,pipeline->has_pixel?pipeline->pixel.hash:0,
-      pipeline->variant,uint32_t(Phase()),targets.samples},indexed?0:count,indexed?count:0);
-  for (size_t i = 0; i < targets.colors.size(); ++i) {
-    const auto& color = targets.colors[i];
-    if (color && (requested_colors & (uint32_t{1} << i))) {
-      color->content_mask |= kContentColor; color->content_serial = ++content_serial;
-    }
-  }
-  if (targets.depth) {
-    const uint32_t written = (fixed.depth_enable && fixed.depth_write_enable ? kContentDepth : 0) |
-        (fixed.stencil_enable && (fixed.stencil_write_mask || fixed.back_stencil_write_mask) ? kContentStencil : 0);
-    targets.depth->content_mask |= written;
-    if (written) targets.depth->content_serial = ++content_serial;
   }
   if (rex::diagnostics::IsEnabled(rex::diagnostics::Category::kNativeTrace)) {
     auto& observed = target_observations[size_t(Phase())];

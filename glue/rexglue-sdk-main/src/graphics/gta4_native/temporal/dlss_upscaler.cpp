@@ -269,7 +269,6 @@ bool DlssUpscaler::Encode(VkCommandBuffer command_buffer, const FrameInput& fram
   auto depth = NgxImage(frame.depth, false);
   auto motion = NgxImage(frame.motion, false);
   auto output = NgxImage(frame.output, true);
-  auto reactive = NgxImage(frame.reactive, false);
   NVSDK_NGX_VK_DLSS_Eval_Params evaluate{};
   evaluate.Feature.pInColor = &color;
   evaluate.Feature.pInOutput = &output;
@@ -285,9 +284,9 @@ bool DlssUpscaler::Encode(VkCommandBuffer command_buffer, const FrameInput& fram
   evaluate.InPreExposure = frame.pre_exposure;
   evaluate.InExposureScale = 1.0f;
   evaluate.InFrameTimeDeltaInMsec = frame.frame_time_ms;
-  // DLSS's current-color bias accepts the reactive mask. FSR's composition mask
-  // is not the same semantic input; the NGX transparency slot is reserved.
-  if (frame.reactive) evaluate.pInBiasCurrentColorMask = &reactive;
+  // Current DLSS models (presets J/K/L/M) do not use pInBiasCurrentColorMask;
+  // only the deprecated preset F did, and it expects a binary mask. The
+  // transparency slot is reserved. DLSS resolves translucency itself.
   // The feature consistently uses NGX auto-exposure; do not mix a supplied
   // title adaptation texture with the auto-exposure create flag.
   const auto result = NGX_VULKAN_EVALUATE_DLSS_EXT(command_buffer, impl_->feature,

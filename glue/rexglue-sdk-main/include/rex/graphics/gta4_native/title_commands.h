@@ -11,7 +11,7 @@
 namespace rex::graphics::gta4_native {
 
 inline constexpr uint32_t kTitleId = 0x545407F2;
-inline constexpr uint32_t kTitleCommandAbi = 33;
+inline constexpr uint32_t kTitleCommandAbi = 34;
 inline constexpr uint32_t kGuestDeviceSize = 0x5780;
 inline constexpr uint32_t kTextureStageCount = 26;
 inline constexpr uint32_t kRenderTargetCount = 4;
@@ -236,6 +236,7 @@ struct SurfaceDescriptor {
   uint32_t width = 0;
   uint32_t height = 0;
   uint32_t sample_type = 0;
+  bool operator==(const SurfaceDescriptor&) const = default;
 };
 
 struct SetDepthStencilCommand {
@@ -378,6 +379,8 @@ struct ResolvePoint {
   int32_t y{};
 };
 
+enum class ResolveContentMapping : uint32_t { kBoundSurface, kPostFxDownsample2x2 };
+
 struct ResolveCommand {
   CommandHeader header{sizeof(ResolveCommand), CommandType::kResolve};
   uint32_t device{};
@@ -404,6 +407,11 @@ struct ResolveCommand {
   uint32_t trace_caller{};
   uint32_t trace_owner{};
   uint32_t trace_source_wrapper{};
+  // A recovered scene operation may name the actual produced image rather than
+  // a console placement view with no independent raster producer. The bound
+  // view still controls sample selection, exponent, destination and clear state.
+  SurfaceDescriptor content_source{};
+  ResolveContentMapping content_mapping = ResolveContentMapping::kBoundSurface;
 };
 
 enum class TextureLockDimension : uint32_t {

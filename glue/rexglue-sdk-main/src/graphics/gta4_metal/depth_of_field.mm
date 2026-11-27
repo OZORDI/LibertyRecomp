@@ -1,3 +1,4 @@
+#include "scene_native_pass.h"
 #include "depth_of_field.h"
 #include "../../ui/metal/context.h"
 #include <algorithm>
@@ -6,7 +7,7 @@ namespace rex::graphics::gta4_metal {
 id<MTLTexture> DepthOfField::Record(const std::shared_ptr<ui::metal::MetalContext>& context,
     id<MTLCommandBuffer> commands, id<MTLTexture> scene, id<MTLTexture> half_scene,
     id<MTLTexture> depth, id<MTLTexture> mask,
-    const gta4_native::SplitPostFxParameters& parameters, std::string& error) {
+    const gta4_native::SplitPostFxParameters& parameters, std::string& error, const Probe& probe) {
   using namespace gta4_native;
   error.clear();
   const bool needs_dof = !NativeDofCanBeElided(parameters.dof_projection,
@@ -85,22 +86,22 @@ id<MTLTexture> DepthOfField::Record(const std::shared_ptr<ui::metal::MetalContex
     descriptor.colorAttachments[0].texture = destination;
     descriptor.colorAttachments[0].loadAction = MTLLoadActionDontCare;
     descriptor.colorAttachments[0].storeAction = MTLStoreActionStore;
-    auto encoder = [commands renderCommandEncoderWithDescriptor:descriptor];
-    if (!encoder) { error = "DoF render encoder failed"; return nil; }
-    encoder.label = [NSString stringWithFormat:@"Liberty DoF pass %u", pass];
+    NativeRenderPass work(descriptor,SceneWorkKind::kPostProcess);
+    work.label = [NSString stringWithFormat:@"Liberty DoF pass %u", pass];
     push.pass_index = pass;
     push.source_extent[0] = int32_t(source.width); push.source_extent[1] = int32_t(source.height);
     push.destination_extent[0] = int32_t(destination.width); push.destination_extent[1] = int32_t(destination.height);
-    [encoder setRenderPipelineState:pipeline_];
-    [encoder setViewport:MTLViewport{0, 0, double(destination.width), double(destination.height), 0, 1}];
-    [encoder setFragmentBytes:&push length:sizeof(push) atIndex:0];
-    [encoder setFragmentTexture:source atIndex:0];
-    [encoder setFragmentTexture:pass == 3 ? images_[2] : source atIndex:1];
-    [encoder setFragmentTexture:depth atIndex:2];
-    [encoder setFragmentTexture:mask atIndex:3];
-    for (NSUInteger slot = 0; slot < 4; ++slot) [encoder setFragmentSamplerState:sampler_ atIndex:slot];
-    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-    [encoder endEncoding];
+    work.pipeline = pipeline_;
+    work.viewport = MTLViewport{0, 0, double(destination.width), double(destination.height), 0, 1};
+    work.fragment.BytesAt(&push,sizeof(push),0);
+    work.fragment.TextureAt(source,0);
+    work.fragment.TextureAt(pass == 3 ? images_[2] : source,1);
+    work.fragment.TextureAt(depth,2);
+    work.fragment.TextureAt(mask,3);
+    for (NSUInteger slot = 0; slot < 4; ++slot) work.fragment.SamplerAt(sampler_,slot);
+    work.primitive=MTLPrimitiveTypeTriangle;work.first=0;work.count=3;
+    if (!work.Submit(commands,error)) return nil;
+    if(probe)probe(destination,pass);
   }
   // The caller publishes this private result only on success; scene is never modified.
   return images_[needs_dof ? 3 : 0];

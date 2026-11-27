@@ -10,6 +10,9 @@
 
 #include "gta4_init.h"
 #include "gta4_gpu_pass_context.h"
+#include "gta4_scene_identity.h"
+#include <rex/graphics/gta4_native/scene_context.h>
+#include "gta4_scene_list.inc"
 
 namespace {
 
@@ -124,6 +127,7 @@ extern "C" void sub_821BB3D8(PPCContext& ctx, uint8_t* base) {
   const uint32_t cursor_after =
       REX_LOAD_U32(kCommandArenaStateGlobal + kCommandArenaCursorOffset);
   const bool wrapped = selector_after != selector_before || cursor_after < cursor_before;
+  gta4::scene_identity::ObserveAllocation(base, returned_pointer, requested_size, wrapped);
   const uint64_t generation =
       wrapped ? g_command_arena_generation.fetch_add(1, std::memory_order_relaxed) + 1
               : g_command_arena_generation.load(std::memory_order_relaxed);
@@ -155,6 +159,8 @@ extern "C" void sub_821BB2D0(PPCContext& ctx, uint8_t* base) {
            access!=PageAccess::kExecuteReadOnly&&access!=PageAccess::kExecuteReadWrite)return {};
         return REX_LOAD_U32(address);
       });
+  gta4::scene_identity::ExecutedListScope scene_list_scope(
+      base,ctx.r3.u32,ctx.r4.u32,ctx.r5.u32,ctx.r6.u32,ctx.r13.u32);
   const uint32_t caller = static_cast<uint32_t>(ctx.lr);
   const uint32_t argument3 = ctx.r3.u32;
   const uint32_t argument4 = ctx.r4.u32;
@@ -172,7 +178,19 @@ extern "C" void sub_821BB2D0(PPCContext& ctx, uint8_t* base) {
       (uint64_t{argument5} << 32) | argument6,
       (generation << 32) | rex::thread::current_thread_system_id());
 
-  __imp__sub_821BB2D0(ctx, base);
+  namespace scene = rex::graphics::gta4_native::scene;
+  if (scene::UsesSceneBackend()) {
+    scene_list::Execute(ctx, base, [&](uint32_t arena, uint32_t page, uint32_t command,
+                                       uint32_t header, uint32_t vtable) {
+      const scene::DeferredCommandScope scope(arena, page, command, header, vtable, ctx.ctr.u32);
+      if (ctx.ctr.u32 == 0x821BB6D8) sub_821BB6D8(ctx, base);
+      else REX_CALL_INDIRECT_FUNC(ctx.ctr.u32);
+    });
+  } else {
+    __imp__sub_821BB2D0(ctx, base);
+  }
+  if (const auto completed = scene_list_scope.Complete((ctx.r3.u32 & 0xFFu) != 0))
+    gta4::scene_identity::PublishCompletedTask(*completed);
 
   const uint64_t elapsed =
       rex::chrono::Clock::QueryHostTickCount() - begin_tick;

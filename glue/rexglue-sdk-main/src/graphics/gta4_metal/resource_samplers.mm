@@ -6,6 +6,7 @@
 #include <array>
 #include <bit>
 #include <cstring>
+#include <chrono>
 
 namespace rex::graphics::gta4_metal {
 namespace {
@@ -21,8 +22,12 @@ MTLSamplerAddressMode Address(xenos::ClampMode mode) {
   }
 }
 }
-void ResourceStore::BeginFrame() {
-  state_->preparation.BeginFrame(); // Revalidate retained immutable jobs at their next consumption.
+void ResourceStore::BeginFrame(uint64_t now_ns) {
+  if (!now_ns) now_ns=uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count());
+  state_->frame_time_ns=std::max(state_->frame_time_ns,now_ns);
+  state_->TrimTextureCache();
+  state_->preparation->BeginFrame(); // Revalidate retained immutable jobs at their next consumption.
   const auto fonts=rex::cvar::Query<bool>("gta4_native_vector_fonts");
   const auto filtering=rex::cvar::GetFlagByName("gta4_texture_filtering");
   const auto anisotropy=rex::cvar::GetFlagByName("gta4_anisotropic_filtering");
@@ -84,16 +89,22 @@ id<MTLSamplerState> ResourceStore::Sampler(const xenos::xe_gpu_texture_fetch_t& 
 }
 
 const MaterialBinding* ResourceStore::FindMaterialBinding(uint32_t handle,const xenos::xe_gpu_texture_fetch_t& fetch){
+  // A scene source awaiting exact validation cannot use the descriptor fast
+  // path, but other immutable resources keep their valid cache entries.
+  if(state_->dirty.contains(handle)){++state_->material_misses;return nullptr;}
   const auto words=std::bit_cast<std::array<uint32_t,6>>(fetch);
   // Four adjacent candidates tolerate ordinary handle alignment without an
   // allocation or a full material/sampler decode on a recurring asset bind.
-  const size_t home=(handle>>4)%state_->material_bindings.size();
-  for(size_t i=0;i<4;++i){
-    auto& b=state_->material_bindings[(home+i)%state_->material_bindings.size()];
-    if(b.epoch==state_->binding_epoch&&b.handle==handle&&b.fetch==words){
+  using S=ResourceStore::State;
+  const size_t home=S::MaterialBindingHome(handle);
+  for(size_t i=0;i<S::kMaterialBindingProbe;++i){
+    auto& b=state_->material_bindings[S::MaterialBindingSlot(home,i)];
+    if(b.handle!=handle)continue;
+    if(b.epoch==state_->binding_epoch&&b.fetch==words){
       state_->TouchTexture(*b.resource);b.resource->use_serial=++state_->serial;
       ++state_->material_hits;return &b;
     }
+    break;
   }
   ++state_->material_misses;return nullptr;
 }
@@ -102,9 +113,17 @@ const MaterialBinding* ResourceStore::RememberMaterialBinding(uint32_t handle,co
   if(!resource||resource->gpu_produced||state_->virtuals.Find(handle)||state_->reflections.contains(handle)||!image||!sampler)return nullptr;
   const auto found=state_->textures.find(handle);
   if(found==state_->textures.end()||found->second!=resource||state_->dirty.contains(handle))return nullptr;
-  const size_t home=(handle>>4)%state_->material_bindings.size();size_t index=home;
-  for(size_t i=0;i<4;++i){const size_t j=(home+i)%state_->material_bindings.size();
-    if(state_->material_bindings[j].epoch!=state_->binding_epoch||state_->material_bindings[j].handle==handle){index=j;break;}}
+  // Reuse this handle's slot first so a handle never occupies two slots, then
+  // the first retired slot, else replace the home slot.
+  using S=ResourceStore::State;
+  const size_t home=S::MaterialBindingHome(handle);
+  size_t index=SIZE_MAX,free_slot=SIZE_MAX;
+  for(size_t i=0;i<S::kMaterialBindingProbe;++i){
+    const size_t j=S::MaterialBindingSlot(home,i);const auto& slot=state_->material_bindings[j];
+    if(slot.handle==handle){index=j;break;}
+    if(free_slot==SIZE_MAX&&slot.epoch!=state_->binding_epoch)free_slot=j;
+  }
+  if(index==SIZE_MAX)index=free_slot!=SIZE_MAX?free_slot:home;
   auto& b=state_->material_bindings[index];b.epoch=state_->binding_epoch;b.handle=handle;
   b.fetch=std::bit_cast<std::array<uint32_t,6>>(fetch);b.resource=resource.get();b.image=image;b.sampler=sampler;
   b.image_id=image.gpuResourceID._impl;b.sampler_id=sampler.gpuResourceID._impl;

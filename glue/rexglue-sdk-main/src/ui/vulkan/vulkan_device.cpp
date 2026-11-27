@@ -25,6 +25,7 @@
 #include <rex/ui/vulkan/native_queue_policy.h>
 
 #include "graphics/gta4_native/temporal/dlss_bootstrap.h"
+#include "graphics/gta4_native/temporal/xess_bootstrap.h"
 
 REXCVAR_DEFINE_BOOL(vulkan_native_queue_separation, true, "UI/Vulkan",
                     "Isolate native offscreen work from drawable-dependent presentation")
@@ -309,6 +310,20 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
       requested_extensions.try_emplace(name, &state->second);
     }
   }
+  // XeSS (Windows runtime only): extensions plus a feature request translated
+  // into this device's own structures below. Absent runtime: nothing changes.
+  graphics::gta4_native::temporal::XessDeviceRequirements xess_requirements;
+  if (vulkan_instance->xess_extensions_enabled()) {
+    xess_requirements = graphics::gta4_native::temporal::QueryXessDeviceRequirements(
+        vulkan_instance->instance(), physical_device, properties.vendorID);
+  } else {
+    xess_requirements.reason = vulkan_instance->xess_unavailable_reason();
+  }
+  std::map<std::string, bool> xess_extension_states;
+  for (const auto& name : xess_requirements.extensions) {
+    auto state = xess_extension_states.emplace(name, false).first;
+    requested_extensions.try_emplace(name, &state->second);
+  }
 
   std::vector<const char*> enabled_extensions;
   {
@@ -351,7 +366,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     for (const auto& name : requirements.extensions) {
       if (!*requested_extensions.at(name)) {
         enabled = false;
-        reason = "Missing required DLSS device extension: " + name;
+        reason = "Missing required device extension: " + name;
         break;
       }
     }
@@ -360,6 +375,8 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
                          device->dlss_unavailable_reason_);
   check_dlss_extensions(dlss_fg_requirements, device->dlss_fg_extensions_enabled_,
                          device->dlss_fg_unavailable_reason_);
+  check_dlss_extensions(xess_requirements, device->xess_extensions_enabled_,
+                         device->xess_unavailable_reason_);
 
   if (with_swapchain && !device->extensions_.ext_KHR_swapchain) {
     REXLOG_WARN("Vulkan device '{}' doesn't support swapchains", properties.deviceName);
@@ -421,6 +438,10 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
   VulkanFeatures<VkPhysicalDeviceRobustness2FeaturesEXT,
                  VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT>
       features_EXT_robustness2;
+  VulkanFeatures<VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT,
+                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT>
+      features_EXT_mutable_descriptor_type;
+  bool xess_mutable_descriptor_linked = false;
 
   if (get_physical_device_properties2_supported) {
     if (properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 2, 0)) {
@@ -469,8 +490,21 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     if (device->extensions_.ext_EXT_robustness2) {
       features_EXT_robustness2.Link(supported_features_2, device_create_info);
     }
+    if (device->xess_extensions_enabled_ && xess_requirements.mutable_descriptor_type) {
+      features_EXT_mutable_descriptor_type.Link(supported_features_2, device_create_info);
+      xess_mutable_descriptor_linked = true;
+    }
     ifn.vkGetPhysicalDeviceProperties2(physical_device, &properties_2);
     ifn.vkGetPhysicalDeviceFeatures2(physical_device, &supported_features_2);
+  }
+  if (device->xess_extensions_enabled_ && xess_requirements.mutable_descriptor_type) {
+    if (xess_mutable_descriptor_linked &&
+        features_EXT_mutable_descriptor_type.supported.mutableDescriptorType) {
+      features_EXT_mutable_descriptor_type.enabled.mutableDescriptorType = VK_TRUE;
+    } else {
+      device->xess_extensions_enabled_ = false;
+      device->xess_unavailable_reason_ = "XeSS requires mutableDescriptorType";
+    }
   }
 
   if (with_native_shader_support &&
@@ -948,6 +982,23 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
 #undef XE_UI_VULKAN_PROPERTY_2
 #undef XE_UI_VULKAN_ENUM_PROPERTY_2
 #undef XE_UI_VULKAN_FEATURE_2
+
+  // XeSS's Vulkan 1.0 feature requests: enable only what the device supports;
+  // an unsupported request makes XeSS unavailable, never device creation fail.
+  if (device->xess_extensions_enabled_) {
+    const auto* requested = reinterpret_cast<const VkBool32*>(&xess_requirements.features);
+    const auto* supported = reinterpret_cast<const VkBool32*>(&supported_features);
+    auto* enabled = reinterpret_cast<VkBool32*>(&enabled_features);
+    constexpr size_t kFeatureCount = sizeof(VkPhysicalDeviceFeatures) / sizeof(VkBool32);
+    bool satisfied = true;
+    for (size_t i = 0; i < kFeatureCount; ++i) satisfied &= !requested[i] || supported[i];
+    if (satisfied) {
+      for (size_t i = 0; i < kFeatureCount; ++i) enabled[i] = enabled[i] || requested[i];
+    } else {
+      device->xess_extensions_enabled_ = false;
+      device->xess_unavailable_reason_ = "XeSS requires an unsupported Vulkan 1.0 device feature";
+    }
+  }
 
   // Create the device.
 

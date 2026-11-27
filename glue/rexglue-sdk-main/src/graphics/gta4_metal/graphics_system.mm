@@ -1,33 +1,54 @@
 #include "graphics_system.h"
 #include "renderer.h"
+#include "scene_runtime.h"
+#include "../gta4_native/scene/input.h"
 
 #include <rex/graphics/gta4_native/fire_escape_trace.h>
 #include <rex/graphics/gta4_native/gpu_pass_origin.h>
+#include <rex/graphics/gta4_native/scene_context.h>
+#include <rex/graphics/gta4_native/scene_publication.h>
 #include <rex/graphics/gta4_native/phone_trace.h>
 #include <rex/graphics/gta4_native/tv_trace.h>
 #include <rex/graphics/gta4_native/title_commands.h>
 #include <rex/graphics/gta4_native/temporal_commands.h>
 #include <rex/logging.h>
+#include <rex/cvar.h>
 #include <rex/system/function_dispatcher.h>
 #include <rex/system/kernel_state.h>
 #include <rex/ui/metal/provider.h>
 #include <rex/ui/windowed_app_context.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <span>
+#include <optional>
 
 namespace rex::graphics::gta4_metal {
 namespace {
 // Diagnostic envelopes are transport metadata, not separate rendering routes.
 // Limit nesting and validate every wrapper before admitting the title payload.
-bool Unwrap(uint32_t& abi, const void*& data, size_t& size, gta4_native::FireTraceContext* fire = nullptr) {
+bool Unwrap(uint32_t& abi, const void*& data, size_t& size, gta4_native::FireTraceContext* fire = nullptr,
+            gta4_native::GpuPassOrigin* execution = nullptr, std::optional<gta4_native::scene::Context>* scene = nullptr) {
   using namespace gta4_native;
   if (!data || size < sizeof(CommandHeader)) return false;
-  for (unsigned depth = 0; depth < 5; ++depth) {
-    if (abi == kTitleCommandAbi) return true;
+  bool have_origin = false, have_scene = false;
+  for (unsigned depth = 0; depth < 7; ++depth) {
+    if (abi == kTitleCommandAbi || (abi == gta4_native::scene::kPublicationAbi && have_origin)) return true;
     if (abi == kGpuPassEnvelopeAbi) {
       GpuPassOrigin origin{};
-      if (!UnpackGpuPassEnvelope(data, size, abi, origin)) return false;
+      if (have_origin || !UnpackGpuPassEnvelope(data, size, abi, origin)) return false;
+      have_origin = true;
+      if (execution) *execution = origin;
+    } else if (abi == gta4_native::scene::kEnvelopeAbi) {
+      if (have_scene) return false;
+      if (scene) {
+        if (!gta4_native::scene::Unpack(data,size,abi,scene->emplace())) return false;
+      } else {
+        gta4_native::scene::Context context;
+        if (!gta4_native::scene::Unpack(data,size,abi,context)) return false;
+      }
+      have_scene = true;
     } else if (abi == kFireTraceEnvelopeAbi) {
       FireTraceContext context{};
       if (!UnpackFireTraceEnvelope(data, size, abi, context)) return false;
@@ -87,9 +108,14 @@ X_STATUS Gta4MetalGraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* dis
     REXLOG_ERROR("gta4-metal: title initialization failed: {}", error);
     return X_STATUS_UNSUCCESSFUL;
   }
-  renderer_ = std::move(renderer);
+  auto scene=std::make_unique<SceneRuntime>(provider_->context(),dispatcher->memory(),*renderer);
+  if(!scene->Initialize(error)) {
+    REXLOG_ERROR("gta4-metal: native scene initialization failed: {}",error);return X_STATUS_UNSUCCESSFUL;
+  }
+  renderer_ = std::move(renderer);scene_runtime_=std::move(scene);
   failures_ = 0;
-  REXLOG_INFO("gta4-metal: title-command renderer connected; abi={} plugin=standalone-metal",
+  profile_submission_mutex_.store(rex::cvar::Query<bool>("gta4_metal_profile_cadence"), std::memory_order_relaxed);
+  REXLOG_INFO("gta4-metal: scene-only renderer connected; abi={} plugin=standalone-metal",
               gta4_native::kTitleCommandAbi);
   return X_STATUS_SUCCESS;
 }
@@ -101,27 +127,75 @@ uint32_t Gta4MetalGraphicsSystem::GetTitleCommandAbi(uint32_t title_id) const {
   return title_id == gta4_native::kTitleId ? gta4_native::kTitleCommandAbi : 0;
 }
 
+uint32_t Gta4MetalGraphicsSystem::GetTitleSceneAbi(uint32_t title_id) const {
+  return title_id == gta4_native::kTitleId ? gta4_native::scene::kPublicationAbi : 0;
+}
+
+std::unique_lock<std::mutex> Gta4MetalGraphicsSystem::LockSubmission() {
+  if (!profile_submission_mutex_.load(std::memory_order_relaxed)) return std::unique_lock(renderer_mutex_);
+  std::unique_lock lock(renderer_mutex_, std::try_to_lock);
+  if (!lock) {
+    const auto start = std::chrono::steady_clock::now();
+    lock.lock();
+    const uint64_t elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - start).count();
+    ++contended_locks_;
+    wait_ns_ += elapsed;
+    peak_wait_ns_ = std::max(peak_wait_ns_, elapsed);
+  }
+  ++submission_locks_;
+  return lock;
+}
+
+bool Gta4MetalGraphicsSystem::SubmitTitleScene(uint32_t title_id,
+    const gta4_native::scene::Input& input) {
+  if(title_id!=gta4_native::kTitleId)return false;
+  auto lock = LockSubmission();
+  if(!renderer_)return false;
+  std::string error;
+  const bool success=scene_runtime_&&scene_runtime_->Capture(input,error);
+  if(!success) {
+    ++failures_;
+    if(failures_<=64 || failures_%4096==0)
+      REXLOG_ERROR("gta4-metal: scene source rejected count={} geometry={:08X} material={:08X} phase={} reason={}",
+          failures_,input.context.geometry,input.context.material,input.origin.retail_phase,error);
+  }
+  return success;
+}
+
+bool Gta4MetalGraphicsSystem::SubmitTitleAttachmentPass(uint32_t title_id,
+    const gta4_native::scene::AttachmentPass& pass) {
+  if (title_id != gta4_native::kTitleId || !pass.view) return false;
+  auto lock = LockSubmission();
+  std::string error;
+  const bool accepted = scene_runtime_ && scene_runtime_->Attachment(pass, error);
+  if (!accepted) REXLOG_ERROR("gta4-metal: scene attachment pass rejected: {}", error);
+  return accepted;
+}
+
 bool Gta4MetalGraphicsSystem::SubmitTitleCommand(uint32_t title_id, uint32_t abi,
                                                  const void* command, size_t size) {
   gta4_native::FireTraceContext trace{};
-  if (title_id != gta4_native::kTitleId || !Unwrap(abi, command, size, &trace)) return false;
-  std::lock_guard lock(renderer_mutex_);
+  gta4_native::GpuPassOrigin origin{};
+  std::optional<gta4_native::scene::Context> scene;
+  if (title_id != gta4_native::kTitleId || !Unwrap(abi, command, size, &trace, &origin, &scene)) return false;
+  auto lock = LockSubmission();
   if (!renderer_) return false;
-  // The game may submit from more than one host thread. Keep instance metadata
-  // local to its submitting thread, and apply it under the same renderer lock
-  // as its draw so another submitter cannot replace a mesh's temporal identity.
-  struct PendingInstance {const void* owner=nullptr;gta4_native::TemporalCommand command{};};
-  thread_local PendingInstance temporal;
-  gta4_native::CommandHeader header{};std::memcpy(&header,command,sizeof(header));
-  if(header.type==gta4_native::CommandType::kTemporalUpdate&&size==sizeof(gta4_native::TemporalCommand)){
-    gta4_native::TemporalCommand value;std::memcpy(&value,command,sizeof(value));
-    if(value.event==gta4_native::TemporalEvent::kInstance){temporal={this,value};return true;}
+  if (abi == gta4_native::scene::kPublicationAbi) {
+    gta4_native::scene::TaskCompleted completed;
+    std::string error;
+    return gta4_native::scene::UnpackTaskCompleted(command,size,abi,origin,completed) &&
+        scene_runtime_&&scene_runtime_->CompleteTask(completed,origin,error);
   }
-  if(header.type==gta4_native::CommandType::kDeviceCreated||header.type==gta4_native::CommandType::kDeviceDestroyed)temporal={};
   std::string error;
-  const bool draw=header.type==gta4_native::CommandType::kDrawPrimitive||header.type==gta4_native::CommandType::kDrawPrimitiveUp||header.type==gta4_native::CommandType::kDrawIndexedPrimitive;
-  if(draw&&temporal.owner==this&&!renderer_->Submit(std::as_bytes(std::span(&temporal.command,1)),error))return false;
-  const bool success = renderer_->Submit({static_cast<const std::byte*>(command), size}, error, &trace);
+  const bool success=scene_runtime_ && scene_runtime_->Operation({static_cast<const std::byte*>(command),size},error);
+  if (success && profile_submission_mutex_.load(std::memory_order_relaxed) && size == sizeof(gta4_native::PresentCommand)) {
+    gta4_native::PresentCommand present;
+    std::memcpy(&present, command, sizeof(present));
+    if (present.header.type == gta4_native::CommandType::kPresent && present.submitted_frame % 300 == 0)
+      REXLOG_INFO("gta4-submission-mutex: frame={} calls={} contended={} wait-ns={} max-wait-ns={}",
+          present.submitted_frame, submission_locks_, contended_locks_, wait_ns_, peak_wait_ns_);
+  }
   if (!success) {
     gta4_native::CommandHeader header{};
     if (size >= sizeof(header)) std::memcpy(&header, command, sizeof(header));
@@ -136,10 +210,10 @@ bool Gta4MetalGraphicsSystem::SubmitTitleCommand(uint32_t title_id, uint32_t abi
 bool Gta4MetalGraphicsSystem::ExecuteTitleCommand(uint32_t title_id, uint32_t abi,
     const void* command, size_t size, void* result, size_t result_size) {
   if (title_id != gta4_native::kTitleId || !result || !Unwrap(abi, command, size)) return false;
-  std::lock_guard lock(renderer_mutex_);
+  auto lock = LockSubmission();
   if (!renderer_) return false;
   std::string error;
-  const bool success = renderer_->Execute({static_cast<const std::byte*>(command), size},
+  const bool success = scene_runtime_ && scene_runtime_->Execute({static_cast<const std::byte*>(command), size},
       {static_cast<std::byte*>(result), result_size}, error);
   if (!success) REXLOG_ERROR("gta4-metal: synchronous command rejected: {}", error);
   return success;
@@ -150,6 +224,7 @@ void Gta4MetalGraphicsSystem::Shutdown() {
   if (presenter_) presenter_->CancelFramePacingWaits();
   {
     std::lock_guard lock(renderer_mutex_);
+    scene_runtime_.reset();
     renderer_.reset();
   }
   if (presenter_) {

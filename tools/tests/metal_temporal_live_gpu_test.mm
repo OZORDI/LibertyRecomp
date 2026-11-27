@@ -554,10 +554,17 @@ void GenerationCoverage(Fixture& f) {
     if (gap != kNotSubmitted) commands = ValidateMotion(f, live, commands);
     InterpolationOutput pair;
     Check(live.Generate(commands, pair, error), error);
-    const bool complete = gap == kComplete || gap == kOccludedMissingDraw || gap == kReactivePixel;
-    Check(bool(pair.real) == complete, "incomplete pixel motion entered interpolation history");
-    Check(bool(pair.generated) == (complete && previous_complete),
-          "generation did not reset across a motion gap");
+    // Presentation gates on the newest COMPLETED validation, so a frame whose
+    // own validation never ran inherits the previous frame's verdict.
+    const bool complete = gap == kComplete || gap == kOccludedMissingDraw || gap == kReactivePixel ||
+                          (gap == kNotSubmitted && previous_complete);
+    // Every resolved frame enters interpolation history, keeping it
+    // continuous; an incomplete frame only withholds its own midpoint. The
+    // midpoint between N-1 and N depends on frame N's motion, so a frame after
+    // a gap may generate again immediately.
+    Check(bool(pair.real), "a resolved frame did not enter interpolation history");
+    Check(bool(pair.generated) == (complete && index > 0),
+          "midpoint admission disagrees with this frame's motion validation");
     if (!complete) Check(!live.generation_skip_reason.empty(), "missing coverage diagnostic");
     [commands commit]; [commands waitUntilCompleted];
     Check(commands.status == MTLCommandBufferStatusCompleted, "coverage integration submission");
@@ -696,9 +703,10 @@ void BackgroundMotion(Fixture& f) {
       }
       auto output=live.Resolve(cb,scene.color,error);Check(output&&live.resolved,error);
       Check(live.AfterComposite(cb,output,error)&&live.StartUi(cb,error),error);
-      std::array<id<MTLBuffer>,2> data{};
+      std::array<id<MTLBuffer>,3> data{};
       auto blit=[cb blitCommandEncoder];
-      const std::array<id<MTLTexture>,2> textures{live.inputs.motion,live.inputs.previous_depth};
+      const std::array<id<MTLTexture>,3> textures{live.inputs.motion,live.inputs.previous_depth,
+                                                  live.inputs.quality};
       for(size_t i=0;i<data.size();++i) {
         data[i]=[f.device newBufferWithLength:16384 options:MTLResourceStorageModeShared];
         [blit copyFromTexture:textures[i] sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
@@ -709,15 +717,23 @@ void BackgroundMotion(Fixture& f) {
       Check(cb.status==MTLCommandBufferStatusCompleted,"background motion GPU submission");
       const auto* motion=static_cast<const std::array<_Float16,2>*>(data[0].contents);
       const auto* old_depth=static_cast<const float*>(data[1].contents);
+      const auto* quality=static_cast<const uint8_t*>(data[2].contents);
       for(size_t y=0;y<64;++y)for(size_t x=0;x<64;++x) {
         const size_t p=y*64+x;
-        if(sequence==1||sequence==5||sequence==8) {
-          Check(old_depth[p]==-1,"background reprojection invented foreground/first/cut correspondence");
+        const uint8_t q=quality[y*256+x];
+        if(sequence==1||sequence==8) {
+          Check(old_depth[p]==-1&&q==255,"first/cut frame invented a temporal correspondence");
+        } else if(sequence==5) {
+          // Unknown foreground under a camera unchanged since frame 4: a
+          // camera-only estimate, marked so frame generation still rejects it.
+          Check(std::abs(old_depth[p]-0.4f)<1.0e-5f&&std::abs(float(motion[p][0]))<0.02f&&
+                    std::abs(float(motion[p][1]))<0.02f&&(q==127||q==128),
+                "unknown foreground lacks a marked camera-only estimate");
         } else if(known) {
-          Check(float(motion[p][0])==7&&float(motion[p][1])==9&&old_depth[p]==0.4f,
+          Check(float(motion[p][0])==7&&float(motion[p][1])==9&&old_depth[p]==0.4f&&q==0,
                 "background reprojection overwrote object motion");
         } else {
-          Check(old_depth[p]==(reversed?0.0f:1.0f),"background previous depth");
+          Check(old_depth[p]==(reversed?0.0f:1.0f)&&q==0,"background previous depth");
           const double nx=(double(x)+0.5)/64*2-1;
           const double ny=1-(double(y)+0.5)/64*2;
           const double den=-0.17364817766693033*nx+0.984807753012208;
@@ -732,6 +748,75 @@ void BackgroundMotion(Fixture& f) {
     }
   }
   std::printf("live_background_rotation_translation_cuts_and_object_preservation=passed\n");
+}
+// Uncaptured foreground (no object history) under a translating camera: the
+// finalize pass must reproduce analytic parallax, mark the estimate, and keep
+// frame generation from accepting it.
+void CameraEstimate(Fixture& f) {
+  std::string error;
+  auto context=std::make_shared<rex::ui::metal::MetalContext>();
+  context->device=f.device;context->queue=f.queue;
+  for(bool reversed:{false,true}) {
+    Live live;Check(live.Initialize(context,error),error);
+    auto depth=std::make_shared<SurfaceResource>();
+    depth->image=LiveImage(f,MTLPixelFormatDepth32Float_Stencil8,64);depth->depth=true;
+    auto scene=f.Textures(64,64);f.Uniform(scene,{0.25f,0.5f,0.75f,1});
+    // Row-vector projection: clip.w=z; standard d=1.01-1.01/z, reversed d=1.01/z-0.01.
+    constexpr double device_depth=0.4;
+    const double z=reversed?1.01/(device_depth+0.01):1.01/(1.01-device_depth);
+    for(uint64_t sequence=1;sequence<=2;++sequence) {
+      auto cb=[f.queue commandBuffer];
+      auto c=LiveFrame(sequence,64);c.jitter={};
+      Check(live.Begin(cb,c,Method::kTaa,64,64,false,error),error);
+      live.execution_projection={1,0,0,0,0,1,0,0,0,0,reversed?-0.01f:1.01f,1,
+                                  0,0,reversed?1.01f:-1.01f,0};
+      live.execution_inverse={1,0,0,0,0,1,0,0,0,0,1,0,sequence==2?1.0f:0.0f,0,0,1};
+      live.execution_camera_valid=true;Check(live.AdoptExecutionCamera(),error);
+      DepthFill(cb,depth->image,device_depth);
+      live.depth_source=depth;live.world_draws=live.history_draws=live.jittered_draws=1;
+      auto output=live.Resolve(cb,scene.color,error);Check(output&&live.resolved,error);
+      Check(live.AfterComposite(cb,output,error)&&live.StartUi(cb,error),error);
+      std::array<id<MTLBuffer>,4> data{};
+      const std::array<id<MTLTexture>,4> textures{live.inputs.motion,live.inputs.previous_depth,
+                                                  live.inputs.quality,live.inputs.reactive};
+      auto blit=[cb blitCommandEncoder];
+      for(size_t i=0;i<data.size();++i) {
+        data[i]=[f.device newBufferWithLength:16384 options:MTLResourceStorageModeShared];
+        [blit copyFromTexture:textures[i] sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+            sourceSize:MTLSizeMake(64,64,1) toBuffer:data[i] destinationOffset:0
+            destinationBytesPerRow:256 destinationBytesPerImage:16384];
+      }
+      [blit endEncoding];
+      Check(live.ValidateMotionCoverage(cb,error),error);
+      [cb commit];[cb waitUntilCompleted];
+      Check(cb.status==MTLCommandBufferStatusCompleted,"camera estimate GPU submission");
+      const auto* motion=static_cast<const std::array<_Float16,2>*>(data[0].contents);
+      const auto* old_depth=static_cast<const float*>(data[1].contents);
+      const auto* quality=static_cast<const uint8_t*>(data[2].contents);
+      const auto* reactive=static_cast<const uint8_t*>(data[3].contents);
+      for(size_t y=0;y<64;++y)for(size_t x=0;x<64;++x) {
+        const size_t p=y*64+x;const uint8_t q=quality[y*256+x];
+        if(sequence==1) {
+          Check(old_depth[p]==-1&&q==255&&reactive[y*256+x]==255,
+                "first frame invented a camera correspondence");
+          continue;
+        }
+        // A world-fixed point seen from a camera moved +1 in x was at
+        // ndc + 1/z previously: 32/z pixels on a 64-wide target.
+        const double expected_x=32.0/z;
+        Check(std::abs(float(motion[p][0])-expected_x)<0.02&&std::abs(float(motion[p][1]))<0.02&&
+                  std::abs(old_depth[p]-float(device_depth))<1.0e-5f&&(q==127||q==128)&&
+                  reactive[y*256+x]==0,
+              "camera-only estimate disagrees with analytic parallax reversed=" +
+                  std::to_string(reversed)+" x="+std::to_string(float(motion[p][0]))+
+                  " expected="+std::to_string(expected_x)+" y="+std::to_string(float(motion[p][1]))+
+                  " depth="+std::to_string(old_depth[p])+" quality="+std::to_string(q)+
+                  " reactive="+std::to_string(reactive[y*256+x]));
+      }
+      live.End();
+    }
+  }
+  std::printf("live_camera_only_estimate_parallax=passed\n");
 }
 void DepthOnlyMotion(Fixture& f) {
   std::string error;
@@ -804,7 +889,7 @@ void DepthOnlyMotion(Fixture& f) {
         std::fprintf(stderr,"depth_motion valid=%d pixel=%zu observed=(%.9g,%.9g) previous_depth=%.9g\n",
             valid,i,float(motion[i][0]),float(motion[i][1]),previous[i]);
       Check(correct_motion,"depth-only current-to-previous motion");
-      Check(raw[32768+(i/64)*256+i%64]==(valid?0:255),"depth-only reactive coverage");
+      Check(raw[32768+(i/64)*256+i%64]==0,"depth-only reactive is color instability, not motion validity");
     }
     live.End();
   }
@@ -830,6 +915,7 @@ int main(int argc, char **argv) {
       ExecutionCameraContinuity(fixture, Method::kTaa);
       ExecutionCameraContinuity(fixture, Method::kMetalFx);
       BackgroundMotion(fixture);
+      CameraEstimate(fixture);
       DepthOnlyMotion(fixture);
       LiveExposureTests(fixture);
       std::printf("metal_temporal_live_gpu=passed cases=%zu checks=%zu\n",

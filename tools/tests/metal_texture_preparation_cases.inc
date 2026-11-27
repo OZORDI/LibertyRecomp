@@ -1,3 +1,17 @@
+#include "graphics/gta4_metal/texture_work_queue.h"
+static void ExerciseRequiredTexturePriority() {
+  using rex::graphics::gta4_metal::TextureWorkQueue;
+  TextureWorkQueue<int> queue;
+  const auto early=std::make_shared<int>(1),visible=std::make_shared<int>(2),later=std::make_shared<int>(3);
+  queue.Push(early);queue.Push(visible);queue.Push(later);
+  Check(queue.Promote(visible),"Required texture did not precede speculative jobs");
+  Check(!queue.Promote(visible),"Repeated demand duplicated a promoted job");
+  Check(queue.Pop()==visible && queue.Pop()==early && queue.Pop()==later && queue.empty(),
+      "Demand promotion lost, duplicated or reordered the remaining queued jobs");
+  Check(!queue.Promote(visible) && !queue.Pop(),"Completed demand was requeued");
+  std::puts("texture_required_priority=passed no_duplicate_work=true");
+}
+
 #include "graphics/gta4_metal/texture_preparation.h"
 
 static std::vector<uint8_t> ReadPreparedImage(const std::shared_ptr<rex::ui::metal::MetalContext>& context,

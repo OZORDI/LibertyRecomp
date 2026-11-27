@@ -1,6 +1,7 @@
 #include <array>
 #include <bit>
 #include <cstdio>
+#include <cmath>
 #include <cstdlib>
 #include <limits>
 #include <rex/graphics/gta4_native/temporal_commands.h>
@@ -64,11 +65,37 @@ void MaterialSampling() {
   c.input_width=2560;c.input_height=1440;
   CHECK(std::abs(temporal::MaterialMipBias(c,true)-(-1.5849625f))<0.00001f);
   c.input_width=c.output_width;c.input_height=c.output_height;
-  CHECK(temporal::MaterialMipBias(c,true)==0.0f);
+  CHECK(temporal::MaterialMipBias(c,true)==temporal::kNativeTemporalMipBias);
   c.method=temporal::Method::kTaa;
-  CHECK(temporal::MaterialMipBias(c,true)==0.0f);
+  CHECK(temporal::MaterialMipBias(c,true)==temporal::kNativeTemporalMipBias);
+  CHECK(temporal::MaterialMipBias(c,false)==0.0f);
   c.input_width=0;
   CHECK(temporal::MaterialMipBias(c,true)==0.0f);
+}
+void ReactiveClassification() {
+  using temporal::ReactiveMode;
+  CHECK(temporal::ClassifyReactiveBlend(true,6,7,0)==ReactiveMode::kCoverage);
+  CHECK(temporal::ClassifyReactiveBlend(true,1,7,0)==ReactiveMode::kCoverage);
+  CHECK(temporal::ClassifyReactiveBlend(true,1,1,0)==ReactiveMode::kAdditive);
+  CHECK(temporal::ClassifyReactiveBlend(true,6,1,0)==ReactiveMode::kAdditiveAlpha);
+  CHECK(temporal::ClassifyReactiveBlend(true,8,0,0)==ReactiveMode::kFull);
+  CHECK(temporal::ClassifyReactiveBlend(true,6,7,4)==ReactiveMode::kFull);
+  CHECK(temporal::ClassifyReactiveBlend(false,1,0,0)==ReactiveMode::kNone);
+  CHECK(temporal::ReactiveScale(ReactiveMode::kNone)==0.0f);
+  CHECK(temporal::ReactiveScale(ReactiveMode::kCoverage)>0.0f&&temporal::ReactiveScale(ReactiveMode::kCoverage)<1.0f);
+  CHECK(temporal::ReactiveScale(ReactiveMode::kFull)==1.0f);
+}
+void JitterCycle() {
+  CHECK(temporal::JitterPhases(3840,2160,3840,2160)==8);
+  CHECK(temporal::JitterPhases(1920,1080,3840,2160)==32);
+  CHECK(temporal::JitterPhases(2560,1440,3840,2160)==18);
+  CHECK(temporal::JitterPhases(1280,720,3840,2160)==64);
+  CHECK(temporal::JitterPhases(0,0,3840,2160)==8);
+  // The cycle repeats exactly and stays within half a pixel.
+  for(uint64_t i=0;i<16;++i){
+    const auto a=temporal::Jitter(i,8),b=temporal::Jitter(i+8,8);
+    CHECK(a==b&&std::abs(a[0])<=0.5f&&std::abs(a[1])<=0.5f);
+  }
 }
 
 void CompositeScratch() {
@@ -208,5 +235,5 @@ void DeclaredBoundaries() {
   CHECK(!registry.Find(1,5,11));
 }
 }  // namespace
-int main(){GeometryBindings();MaterialSampling();CompositeScratch();ExecutionAndJitter();Provenance();DeclaredBoundaries();
+int main(){GeometryBindings();MaterialSampling();ReactiveClassification();JitterCycle();CompositeScratch();ExecutionAndJitter();Provenance();DeclaredBoundaries();
   std::printf("temporal draw policy: %u checks passed\n",checks);return 0;}

@@ -24,7 +24,9 @@ struct Vertex {
 };
 struct DrawConstants {
   std::array<float, 2> extent, jitter, previous_jitter;
-  uint32_t valid, reactive, ui_mode = 0, padding[3]{};
+  uint32_t valid, reactive, ui_mode = 0;
+  float reactive_scale = 0;
+  uint32_t padding[2]{};
 };
 static_assert(sizeof(DrawConstants) == 48);
 struct Push {
@@ -186,7 +188,10 @@ int main(int argc, char **argv) {
                     jittered ? std::array<float, 2>{-0.01171875f, 0.00390625f}
                              : std::array<float, 2>{0, 0},
                     uint32_t(valid),
-                    uint32_t(reactive)};
+                    // Full-footprint reactive mode at unit scale; missing
+                    // history alone is no longer a reactive (color) signal.
+                    reactive ? 4u : 0u};
+                c.reactive_scale = reactive ? 1.0f : 0.0f;
                 c.ui_mode = mask_mode;
                 word(cb, (8 + 3) * 16, 0);
                 word(cb, (8 + 3) * 16 + 4, 0);
@@ -453,10 +458,8 @@ int main(int argc, char **argv) {
                     const auto r = static_cast<const uint8_t *>(
                         outputs[2].contents)[y * 512 + x];
                     Check(
-                        r == (reject_alpha         ? 0
-                              : !valid || reactive ? 255
-                                                   : 0),
-                        "invalid-history/reactive output or discard incorrect");
+                        r == (reject_alpha ? 0 : reactive ? 255 : 0),
+                        "reactive output or discard incorrect");
                   }
                 ++cases;
               }

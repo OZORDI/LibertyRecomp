@@ -44,15 +44,22 @@ void main() {
   float z=texelFetch(source_depth,at,0).r;
   imageStore(output_depth,at,vec4(z));
   float far_z=p.reversed!=0?0.0:1.0;
-  // Only the infinite clear-depth environment has camera-only correspondence.
-  // Missing foreground motion is never repaired using a camera transform.
-  if(p.history==0||z!=far_z||imageLoad(previous_depth,at).r>=0)return;
+  // history 1: the infinite clear-depth environment, rotation-only transform.
+  // history 3: every other visible pixel drawn without object history
+  // (uncaptured, ambiguous or newly keyed geometry) receives a camera-only
+  // estimate from its depth with the full camera transform. Object motion,
+  // where present (previous depth >= 0), is never replaced.
+  if(p.history==0||imageLoad(previous_depth,at).r>=0)return;
+  bool environment=z==far_z;
+  if(p.history==1?!environment:(p.history!=3||environment||isnan(z)||isinf(z)||z<0||z>1))return;
   vec2 uv=(vec2(pixel)+0.5-p.jitter)/vec2(p.extent);
   vec2 current=(uv*2-1)*vec2(1,-1)-p.half_pixel;
-  vec4 previous=p.reprojection*vec4(current,far_z,1);
+  vec4 previous=p.reprojection*vec4(current,z,1);
   if(any(isnan(previous))||any(isinf(previous))||previous.w<=1e-6)return;
   vec2 velocity=(previous.xy/previous.w-current)*vec2(p.extent)*vec2(0.5,-0.5);
   if(any(isnan(velocity))||any(isinf(velocity))||any(greaterThan(abs(velocity),vec2(65504))))return;
+  float prior=environment?far_z:previous.z/previous.w;
+  if(isnan(prior)||isinf(prior)||prior<0||prior>1)return;
   imageStore(motion,at,vec4(velocity,0,0));
-  imageStore(previous_depth,at,vec4(far_z));
+  imageStore(previous_depth,at,vec4(prior));
 }

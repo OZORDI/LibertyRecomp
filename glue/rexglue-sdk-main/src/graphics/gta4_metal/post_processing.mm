@@ -1,3 +1,4 @@
+#include "scene_native_pass.h"
 #include "post_processing.h"
 #include "../../ui/metal/context.h"
 #include <postfx/smaa/AreaTex.h>
@@ -5,6 +6,28 @@
 #include <algorithm>
 
 namespace rex::graphics::gta4_metal {
+namespace {
+class TitleOutputWork final : public SceneFrameWork {
+ public:
+  ui::metal::OutputTransfer transfer;
+  id<MTLTexture> source=nil,destination=nil;
+  ui::metal::OutputTransferConstants constants{};
+  SceneWorkKind kind() const noexcept override {return SceneWorkKind::kPostProcess;}
+  size_t owned_bytes() const noexcept override {return sizeof(*this);}
+  bool Encode(const SceneFrameExecution& context,std::string& error) const override {
+    auto descriptor=[MTLRenderPassDescriptor renderPassDescriptor];
+    descriptor.colorAttachments[0].texture=destination;
+    descriptor.colorAttachments[0].loadAction=MTLLoadActionDontCare;
+    descriptor.colorAttachments[0].storeAction=MTLStoreActionStore;
+    if (auto* timing=CurrentSceneGpuTiming()) timing->Render(descriptor,@"Liberty final title image");
+    auto encoder=[context.commands renderCommandEncoderWithDescriptor:descriptor];
+    if (!encoder) {error="Owned title-output encoder creation failed";return false;}
+    encoder.label=@"Liberty final title image";
+    const bool result=transfer.Draw(encoder,source,destination,constants,error);
+    [encoder endEncoding];return result;
+  }
+};
+}
 bool PostProcessing::Initialize(std::shared_ptr<ui::metal::MetalContext> context, std::string& error) {
   @autoreleasepool {
     if (context_) return true;
@@ -107,17 +130,17 @@ bool PostProcessing::Record(id<MTLCommandBuffer> commands, id<MTLTexture> source
         // Edge detection discards non-edges; zero is meaningful input to weights.
         pass.colorAttachments[0].loadAction = MTLLoadActionClear;
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-        auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
-        if (!encoder) { error = "SMAA encoder creation failed"; return false; }
-        encoder.label = [NSString stringWithFormat:@"Liberty SMAA pass %zu", i];
-        [encoder setRenderPipelineState:pipelines_[q][i]];
-        [encoder setCullMode:MTLCullModeNone];
-        [encoder setViewport:MTLViewport{0, 0, double(source.width), double(source.height), 0, 1}];
-        [encoder setFragmentTextures:textures[i].data() withRange:NSMakeRange(0, counts[i])];
-        [encoder setFragmentSamplerStates:samplers[i].data() withRange:NSMakeRange(0, counts[i])];
-        [encoder setFragmentBytes:constants.data() length:sizeof(constants) atIndex:0];
-        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-        [encoder endEncoding];
+        NativeRenderPass work(pass,SceneWorkKind::kPostProcess);
+        work.label=[NSString stringWithFormat:@"Liberty SMAA pass %zu",i];
+        work.pipeline=pipelines_[q][i];work.cull=MTLCullModeNone;
+        work.viewport=MTLViewport{0,0,double(source.width),double(source.height),0,1};
+        for (NSUInteger index=0;index<counts[i];++index) {
+          work.fragment.TextureAt(textures[i][index],index);
+          work.fragment.SamplerAt(samplers[i][index],index);
+        }
+        work.fragment.BytesAt(constants.data(),sizeof(constants),0);
+        work.count=3;
+        if (!work.Submit(commands,error)) return false;
       }
       source = images_[2];
     } else {
@@ -127,16 +150,9 @@ bool PostProcessing::Record(id<MTLCommandBuffer> commands, id<MTLTexture> source
     constants.output_mode = 4u | (route.presentation_fxaa ? 16u : 0u) | (dither ? 8u : 0u);
     if (route.supersampling_pixel_factor > 1 &&
         (source.width != destination.width || source.height != destination.height)) constants.output_mode |= 32u;
-    auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
-    pass.colorAttachments[0].texture = destination;
-    pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-    auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
-    if (!encoder) { error = "Output-transfer encoder creation failed"; return false; }
-    encoder.label = @"Liberty final title image";
-    const bool success = transfer_.Draw(encoder, source, destination, constants, error);
-    [encoder endEncoding];
-    return success;
+    auto work=std::make_shared<TitleOutputWork>();
+    work->transfer=transfer_;work->source=source;work->destination=destination;work->constants=constants;
+    return SubmitSceneFrameWork(commands,std::move(work),error);
   }
 }
 

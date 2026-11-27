@@ -1,16 +1,21 @@
 #pragma once
+#include <cstddef>
 #include <rex/graphics/gta4_native/temporal_commands.h>
 #include "../../../ui/metal/context.h"
 #include "../resources.h"
 #include "effects.h"
 #include "geometry_history.h"
 #include "motion_coverage.h"
+#include "draw_policy.h"
 namespace rex::graphics::gta4_metal::temporal {
 struct DrawParameters {
   std::array<float, 2> input_extent{}, jitter_clip{}, previous_jitter_clip{};
-  uint32_t valid_history = 0, reactive = 0, ui_mode = 0, padding[3]{};
+  uint32_t valid_history = 0, reactive = 0, ui_mode = 0;
+  float reactive_scale = 0;
+  uint32_t padding[2]{};
 };
 static_assert(sizeof(DrawParameters) == 48);
+static_assert(offsetof(DrawParameters, reactive_scale) == 36);
 class Live {
  public:
   bool Initialize(std::shared_ptr<ui::metal::MetalContext>, std::string&);
@@ -61,6 +66,13 @@ class Live {
   uint64_t instance = 0, drawable = 0, pose = 0, world_draws = 0, history_draws = 0,
            reactive_draws = 0, ui_draws = 0, jittered_draws = 0;
   std::string fallback_reason, generation_skip_reason;
+  // First draw-level reason this scene's motion cannot be trusted for
+  // interpolation; survives until End(), unlike the per-call skip reason.
+  std::string motion_veto_reason;
+  uint64_t generated_frames = 0, skipped_generation_frames = 0;
+  // Every temporal history reset shows one raw (aliased) frame; count them.
+  uint64_t history_resets = 0;
+  std::string last_reset_reason;
   uint64_t composite_shader = 0, filtered_composites = 0;
   uint32_t composite_scene_stage = 0;
   Frame metadata{};
@@ -79,7 +91,7 @@ class Live {
   id<MTLLibrary> library_ = nil;
   id<MTLFunction> depth_motion_fragment_ = nil;
   id<MTLComputePipelineState> depth_export_ = nil, color_copy_ = nil, compose_ = nil,
-                              compose_inplace_ = nil, exposure_hint_ = nil, background_motion_ = nil;
+                              compose_inplace_ = nil, exposure_hint_ = nil, finalize_ = nil;
   id<MTLTexture> converted_ = nil, half_scene_ = nil, spatial_output_ = nil;
   id<MTLTexture> exposure_ = nil;
   id<MTLTexture> recovered_composite_ = nil;
@@ -90,15 +102,15 @@ class Live {
   Output resolved_;
   bool previous_camera_valid_ = false, composite_ready_ = false;
   std::array<float, 16> previous_camera_{};
-  std::array<float, 16> previous_projection_{}, background_transform_{};
+  std::array<float, 16> previous_projection_{}, background_transform_{}, camera_transform_{};
   History camera_history_;
-  bool background_history_valid_ = false;
+  bool background_history_valid_ = false, camera_history_valid_ = false;
   uint64_t last_time_ns_ = 0, last_epoch_ = 0, last_view_ = 0, smoothed_interval_ns_ = 0;
   uint64_t uncovered_frames_ = 0;
   bool CreateImage(__strong id<MTLTexture>&, MTLPixelFormat, uint32_t, uint32_t, NSString*,
                    std::string&);
   bool Clear(id<MTLCommandBuffer>, id<MTLTexture>, double, std::string&);
-  void ResetHistory();
-  bool CompleteBackgroundMotion(id<MTLCommandBuffer>, std::string&);
+  void ResetHistory(std::string reason);
+  bool FinalizeInputs(id<MTLCommandBuffer>, std::string&);
 };
 }  // namespace rex::graphics::gta4_metal::temporal

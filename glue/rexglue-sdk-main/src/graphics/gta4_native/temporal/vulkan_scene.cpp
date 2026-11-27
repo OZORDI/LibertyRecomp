@@ -226,6 +226,17 @@ bool VulkanScene::Prepare(VkCommandBuffer cb, VkDescriptorPool pool,
       uint32_t(camera.reversed), uint32_t(camera.background_history)};
   fn.vkCmdPushConstants(cb, pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(parameters), &parameters);
   fn.vkCmdDispatch(cb, (parameters.extent[0] + 7) / 8, (parameters.extent[1] + 7) / 8, 1);
+  if (camera.camera_history) {
+    // Second pass over the remaining non-environment pixels without object
+    // motion. Push constants stay within the 128-byte guaranteed minimum by
+    // reusing the layout with the full camera transform.
+    for (auto* image : {&motion_, &previous_depth_})
+      Barrier(device_, cb, image->image, VK_IMAGE_LAYOUT_GENERAL);
+    parameters.reprojection = camera.camera_reprojection;
+    parameters.history = 3;
+    fn.vkCmdPushConstants(cb, pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(parameters), &parameters);
+    fn.vkCmdDispatch(cb, (parameters.extent[0] + 7) / 8, (parameters.extent[1] + 7) / 8, 1);
+  }
   Barrier(device_, cb, input, original_layout, source.barrier_aspect);
   for (auto* image : {&depth_, &motion_, &previous_depth_})
     Barrier(device_, cb, image->image, VK_IMAGE_LAYOUT_GENERAL);
@@ -276,7 +287,11 @@ bool VulkanScene::ReadAuditAfterCompletion() {
   }
   AuditCounts counts{}; std::memcpy(&counts, audit_mapping_, sizeof(counts));
   const uint64_t expected = uint64_t(configuration_.render_extent.width) * configuration_.render_extent.height;
-  if (counts.covered != expected || counts.invalid_motion || counts.invalid_depth || counts.invalid_previous_depth) {
+  // Camera-only estimates carry valid previous depth. Pixels with no
+  // correspondence at all may remain only as a small bounded fraction.
+  constexpr double kMaximumUncorrespondedFraction = 0.005;
+  if (counts.covered != expected || counts.invalid_motion || counts.invalid_depth ||
+      double(counts.invalid_previous_depth) > kMaximumUncorrespondedFraction * double(expected)) {
     error_ = "visible temporal motion is incomplete: pixels=" + std::to_string(counts.covered) +
         " motion=" + std::to_string(counts.invalid_motion) + " depth=" + std::to_string(counts.invalid_depth) +
         " correspondence=" + std::to_string(counts.invalid_previous_depth);

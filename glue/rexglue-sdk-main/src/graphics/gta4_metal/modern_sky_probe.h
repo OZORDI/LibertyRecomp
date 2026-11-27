@@ -21,11 +21,27 @@ class ModernSkyProbe {
     float minimum = 0, maximum = 0;
     std::array<float, 4> top_center{};
   };
+  struct ImageCapture {
+    id<MTLBuffer> pixels = nil;
+    std::string context;
+  };
+  struct ImageStatistics {
+    uint32_t black = 0, invalid = 0, negative = 0;
+    uint32_t upper_black = 0, upper_invalid = 0;
+    float minimum = 0, maximum = 0;
+    std::array<float, 4> top_left{}, top_center{}, top_right{}, center{};
+  };
+  // A completed GPU readback, not a raster-coverage query or a semantic sky mask.
+  // The returned capture is optional for callers; the completion owns its data.
+  std::shared_ptr<ImageCapture> Snapshot(id<MTLDevice>, id<MTLCommandBuffer>, id<MTLTexture>,
+      std::string context, std::string& error);
+  static ImageStatistics ReadImage(const ImageCapture&);
   std::shared_ptr<Capture> Start(id<MTLDevice>, id<MTLCommandBuffer>, id<MTLTexture>,
       std::string context, std::string& error);
   bool Finish(id<MTLCommandBuffer>, id<MTLTexture>, std::shared_ptr<Capture>, std::string& error);
   static Statistics Read(const Capture&);
  private:
+  bool Prepare(id<MTLDevice>, id<MTLCommandBuffer>, id<MTLTexture>, std::string&);
   bool Sample(id<MTLCommandBuffer>, id<MTLTexture>, id<MTLBuffer>, std::string&);
   id<MTLComputePipelineState> single_ = nil, multisample_ = nil;
 };

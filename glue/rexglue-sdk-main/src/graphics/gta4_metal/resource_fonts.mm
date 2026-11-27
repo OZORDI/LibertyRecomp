@@ -1,3 +1,4 @@
+#include "scene_native_pass.h"
 #include "resource_state.h"
 #include "../gta4_native/core/font_atlas.h"
 #include <rex/graphics/pipeline/texture/conversion.h>
@@ -41,8 +42,17 @@ std::shared_ptr<TextureResource> ResourceStore::State::FontTexture(uint32_t hand
       info.has_packed_mips, info.memory.base_address != 0, info.mip_max_level);
   uint32_t packed_x = 0, packed_y = 0;
   const auto address = info.GetMipLocation(0, &packed_x, &packed_y, true);
-  const auto source = memory.Read(address, layout.base.level_data_extent_bytes, true);
-  if (source.empty()) { error = "Font atlas guest payload is not readable"; return {}; }
+  const auto guest_source = memory.Read(address, layout.base.level_data_extent_bytes, true);
+  if (guest_source.empty()) { error = "Font atlas guest payload is not readable"; return {}; }
+  // The replacement depends on the original title atlas identity. Retain its
+  // exact source bytes, not merely the font ID, so absent allocation stamps
+  // don't regenerate and upload the same host atlas for every text draw.
+  std::vector<TexturePreparation::Mip> sources;
+  if (guest_source.size()<=TexturePreparation::kPublishedSourceBudget) {
+    TexturePreparation::Mip mip;mip.address=address;
+    mip.source.assign(guest_source.begin(),guest_source.end());sources.push_back(std::move(mip));
+  }
+  const auto source=sources.empty()?guest_source:std::span<const uint8_t>(sources.front().source);
   const auto extent = info.GetMipExtent(0, true);
   std::vector<uint8_t> linear(kFontIdentityBytes);
   constexpr uint32_t blocks = 128, block_bytes = 16;
@@ -84,7 +94,7 @@ std::shared_ptr<TextureResource> ResourceStore::State::FontTexture(uint32_t hand
     offsets[i] = total; pitches[i] = (size + 255) & ~size_t(255);
     total += pitches[i] * size;
   }
-  auto staging=preparation.Staging(context->device,commands,total);
+  auto staging=preparation->Staging(context->device,commands,total);
   if (!staging) { error = "Font upload allocation failed"; return {}; }
   for (size_t i = 0; i < mips.size(); ++i) {
     const size_t size = kFontAtlasExtent >> i;
@@ -93,16 +103,13 @@ std::shared_ptr<TextureResource> ResourceStore::State::FontTexture(uint32_t hand
                   mips[i].data() + y * size, size);
   }
   end_render();
-  auto blit = [commands blitCommandEncoder];
-  if (!blit) { error = "Font upload encoder unavailable"; return {}; }
-  blit.label = @"Liberty high-resolution font upload";
+  NativeBlitPass work(SceneWorkKind::kUpload);
+  work.label = @"Liberty high-resolution font upload";
   for (size_t i = 0; i < mips.size(); ++i) {
     const NSUInteger size = kFontAtlasExtent >> i;
-    [blit copyFromBuffer:staging.buffer sourceOffset:staging.offset+offsets[i] sourceBytesPerRow:pitches[i]
-        sourceBytesPerImage:pitches[i] * size sourceSize:MTLSizeMake(size, size, 1)
-        toTexture:image destinationSlice:0 destinationLevel:i destinationOrigin:MTLOriginMake(0, 0, 0)];
+    work.Upload(staging.buffer,staging.offset+offsets[i],pitches[i],pitches[i] * size,MTLSizeMake(size, size, 1),image,0,i,MTLOriginMake(0, 0, 0));
   }
-  [blit endEncoding];
+  if (!work.Submit(commands,error)) return {};
   image.label = [NSString stringWithFormat:@"Liberty font %u %s", font_id, VectorFontSetName(set)];
   auto resource = std::make_shared<TextureResource>();
   resource->image = image; resource->font_view = view;
@@ -110,6 +117,8 @@ std::shared_ptr<TextureResource> ResourceStore::State::FontTexture(uint32_t hand
   resource->font_id = font_id; resource->font_replacement = true;
   resource->initialized = resource->storage_initialized = true;
   resource->generation = next_generation++; resource->use_serial = ++serial;
+  InstallTexture(handle,resource);
+  preparation->RememberPublished(handle,fetch,std::move(sources));
   REXLOG_INFO("gta4-metal-fonts: font={} handle={:08X} set={} identity={:016X} size={} mips={}",
       font_id, handle, VectorFontSetName(set), identity, image.width, image.mipmapLevelCount);
   return resource;

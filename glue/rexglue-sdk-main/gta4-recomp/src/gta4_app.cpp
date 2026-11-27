@@ -1,3 +1,4 @@
+#include "gta4_renderer_policy.h"
 #include "gta4_app.h"
 #include "gta4_present_mode_policy.h"
 #include "gta4_streaming_hooks.h"
@@ -160,11 +161,12 @@ REXCVAR_DEFINE_STRING(gta4_reflection_capture_distance, "original",
     .allowed({"original", "extended", "far"});
 REXCVAR_DEFINE_STRING(gta4_native_anti_aliasing, "smaa", "GTA IV/Graphics/Anti-Aliasing",
                       "Anti-aliasing: off, fxaa, smaa, deferred MSAA, or even-factor SSAA")
-    // `spatial` remains loadable as a deprecated compatibility alias. It is
+    // `spatial` and the removed SSAA factors (6x, 10x-16x) remain loadable as
+    // deprecated compatibility aliases, resolved to a supported mode. They are
     // never exposed by the frontend or accepted by the controller setter.
-    .allowed({"off", "fxaa", "smaa", "taa", "metalfx_taa", "msaa2x", "msaa4x", "msaa4x_smaa", "ssaa2x", "ssaa4x",
-              "ssaa6x", "ssaa8x", "ssaa10x", "ssaa12x", "ssaa14x", "ssaa16x",
-              "spatial"});
+    .allowed({"off", "fxaa", "smaa", "taa", "metalfx_taa", "msaa2x", "msaa4x", "msaa4x_smaa",
+              "ssaa2x", "ssaa4x", "ssaa8x",
+              "spatial", "ssaa6x", "ssaa10x", "ssaa12x", "ssaa14x", "ssaa16x"});
 REXCVAR_DEFINE_BOOL(gta4_metalfx_frame_generation, false, "GTA IV/Graphics/Display",
                     "MetalFX 2x frame interpolation; requires temporal AA and synchronized display")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
@@ -180,7 +182,7 @@ REXCVAR_DEFINE_STRING(gta4_native_smaa_quality, "high", "GTA IV/Graphics/Anti-Al
     .allowed({"low", "medium", "high", "ultra"});
 REXCVAR_DEFINE_STRING(gta4_native_upscaler, "native", "GTA IV/Graphics/Upscaling",
                       "Output upscaler: native, fsr1, MetalFX, FSR 3.1, or DLSS; temporal modes require backend support")
-    .allowed({"native", "fsr1", "metalfx", "fsr3", "dlss"})
+    .allowed({"native", "fsr1", "metalfx", "fsr3", "dlss", "xess"})
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_STRING(gta4_temporal_upscaler_quality, "quality", "GTA IV/Graphics/Upscaling",
                       "FSR 3.1/DLSS preset; dimensions come from the active provider")
@@ -450,7 +452,7 @@ AntiAliasingApplyResult SetConfiguredAntiAliasingMode(std::string_view value) {
     return AntiAliasingApplyResult::kRejected;
   }
   const auto upscaler = rex::cvar::GetFlagByName("gta4_native_upscaler");
-  if ((upscaler == "fsr3" || upscaler == "dlss") &&
+  if ((upscaler == "fsr3" || upscaler == "dlss" || upscaler == "xess") &&
       (UsesSceneMsaa(*requested) || UsesSceneSupersampling(*requested))) {
     REXLOG_WARN("GTA4AAPolicy: {} requires a single-sample scene; select Native upscaling before {}",
                 upscaler, value);
@@ -647,7 +649,7 @@ void GTA4App::OnPreSetup(rex::RuntimeConfig& config) {
   rex::input::mnk::SetNativeControllerCompatibilityBindings(
       gta4::input::KeyboardControllerBindings());
   if (!config.graphics && config.gpu_plugin.empty()) {
-    config.gpu_plugin = "gta4-native";
+    config.gpu_plugin = gta4::renderer::kDefaultPlugin;
   }
 
   // Resolve the backend-dependent combination before the AA controller latches
@@ -655,7 +657,8 @@ void GTA4App::OnPreSetup(rex::RuntimeConfig& config) {
   // the active render graph until the next launch.
   const bool metal_backend=config.gpu_plugin=="gta4-metal";
   const bool vendor_temporal_requested = REXCVAR_GET(gta4_native_upscaler) == "fsr3" ||
-                                        REXCVAR_GET(gta4_native_upscaler) == "dlss";
+                                        REXCVAR_GET(gta4_native_upscaler) == "dlss" ||
+                                        REXCVAR_GET(gta4_native_upscaler) == "xess";
   if (vendor_temporal_requested && config.gpu_plugin != "gta4-native") {
     REXLOG_WARN("{} requires the native Vulkan renderer; using native resolution on this backend",
                 REXCVAR_GET(gta4_native_upscaler));

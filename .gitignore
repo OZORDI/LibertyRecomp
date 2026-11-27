@@ -677,6 +677,9 @@ build-codegen/
 !glue/rexglue-sdk-main/gta4-recomp/tools/derive_frontend_advanced_menu_layout.py
 !glue/rexglue-sdk-main/gta4-recomp/tools/verify_gta4_keyboard_consumers.py
 !tools/analyze_native_memory.py
+!tools/tests/extract_scene_model_reference.py
+!tools/tests/extract_scene_geometry_reference.py
+!tools/tests/extract_scene_material_reference.py
 !tools/test_analyze_native_memory.py
 !tools/validate_shader_preservation.py
 !tools/test_validate_shader_preservation.py
@@ -789,6 +792,7 @@ CMakeUserPresets.json
 !/tools/metal/temporal_shader_variants.py
 !/tools/metal/audit_shaders.py
 !/tools/metal/verify_sky_orientation.py
+!/tools/trace_modern_shaders.py
 !/tools/tests/build_metal_temporal_motion_fixture.py
 !/tools/tests/build_metal_geometry_fixture.py
 !/tools/tests/test_metal_shader_archive.py

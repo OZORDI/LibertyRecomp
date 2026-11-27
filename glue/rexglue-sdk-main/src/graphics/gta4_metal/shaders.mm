@@ -8,6 +8,7 @@
 #include <cstring>
 #include <filesystem>
 #include <list>
+#include <mutex>
 #include <span>
 #include <unordered_map>
 #include <utility>
@@ -48,6 +49,9 @@ struct LibraryKeyHash {
 // Returned Metal objects have normal ARC ownership and may outlive LRU eviction.
 struct ShaderCache::Impl {
   explicit Impl(std::shared_ptr<ui::metal::MetalContext> value) : context(std::move(value)) {}
+  // Pipelines are realized on the scene recording thread and the frame
+  // encoder threads; every cache lookup and insertion is serialized here.
+  std::recursive_mutex mutex;
   struct FunctionEntry {
     id<MTLFunction> function = nil;
     std::list<FunctionKey>::iterator position;
@@ -110,6 +114,7 @@ ShaderCache::ShaderCache(std::shared_ptr<ui::metal::MetalContext> context, std::
 ShaderCache::~ShaderCache() = default;
 
 bool ShaderCache::Initialize(std::string& error) {
+  std::lock_guard lock(impl_->mutex);
   @autoreleasepool {
     if (!impl_->index.records().empty()) { error.clear(); return true; }
     NSString* name = [NSString stringWithUTF8String:impl_->resource_name.c_str()];
@@ -120,6 +125,7 @@ bool ShaderCache::Initialize(std::string& error) {
 }
 
 bool ShaderCache::InitializeFile(const std::string& path, std::string& error) {
+  std::lock_guard lock(impl_->mutex);
   @autoreleasepool {
     error.clear();
     if (!impl_->context || !impl_->context->device) { error = "Metal shader cache requires a device"; return false; }
@@ -145,11 +151,13 @@ bool ShaderCache::InitializeFile(const std::string& path, std::string& error) {
 }
 
 std::optional<ShaderMetadata> ShaderCache::Lookup(uint64_t hash,gta4_native::ShaderStage stage,std::string& error) {
+  std::lock_guard lock(impl_->mutex);
   const auto* value=Metadata(hash,stage,error);
   return value?std::optional(*value):std::nullopt;
 }
 
 const ShaderMetadata* ShaderCache::Metadata(uint64_t hash,gta4_native::ShaderStage stage,std::string& error) {
+  std::lock_guard lock(impl_->mutex);
   error.clear();
   if(auto existing=impl_->metadata.find(hash);existing!=impl_->metadata.end()){
     if(existing->second.stage!=stage){error="Metal shader stage disagrees with cached metadata";return nullptr;}
@@ -176,6 +184,7 @@ const ShaderMetadata* ShaderCache::Metadata(uint64_t hash,gta4_native::ShaderSta
 id<MTLFunction> ShaderCache::Function(uint64_t hash, gta4_native::ShaderStage stage,
                                      uint32_t specialization, bool late, std::string& error, bool isolated_ui) {
   @autoreleasepool {
+    std::lock_guard lock(impl_->mutex);
     error.clear();
     const auto* record = impl_->index.Find(hash, MetalArchiveStage(uint32_t(stage)));
     if (!record) { error = "Metal shader hash or stage is absent"; return nil; }
@@ -206,6 +215,7 @@ id<MTLFunction> ShaderCache::Function(uint64_t hash, gta4_native::ShaderStage st
 }
 
 void ShaderCache::Clear() {
+  std::lock_guard lock(impl_->mutex);
   impl_->functions.clear();
   impl_->function_lru.clear();
   impl_->libraries.clear();

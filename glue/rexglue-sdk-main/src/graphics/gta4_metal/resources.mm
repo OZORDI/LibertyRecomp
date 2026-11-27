@@ -53,6 +53,35 @@ MTLPixelFormat ResourceStore::SurfaceFormat(uint32_t format,bool depth) {
   }
 }
 
+// Adapt Skate's hysteresis, cold-working-set protection and bounded eviction.
+// Our hard admission rule remains separate: proactive work must never make a
+// needed draw disappear. A saved cursor bounds scanning even with pinned names
+// at the front of the LRU. CPU holders and command buffers retain exact images.
+void ResourceStore::State::TrimTextureCache() {
+  const size_t high=texture_budget-texture_budget/16;
+  const size_t low=texture_budget-texture_budget/8;
+  texture_soft_pressure |= resident_texture_bytes>high;
+  if (!texture_soft_pressure) return;
+  if (resident_texture_bytes<=low) {texture_soft_pressure=false;return;}
+  ++texture_maintenance_passes;
+  auto next=texture_lru.begin();
+  if (const auto found=textures.find(texture_trim_cursor);found!=textures.end())
+    next=found->second->recency;
+  size_t examined=0,evicted=0;
+  const size_t maximum=std::min<size_t>(256,texture_lru.size());
+  constexpr uint64_t minimum_idle_ns=5000000000ull;
+  for (;next!=texture_lru.end() && examined<maximum && evicted<64 && resident_texture_bytes>low;++examined) {
+    const auto handle=*next++;
+    const auto& texture=textures.at(handle);
+    if (texture->gpu_produced || virtuals.Find(handle) || reflections.contains(handle) ||
+        frame_time_ns<texture->last_use_ns || frame_time_ns-texture->last_use_ns<minimum_idle_ns)
+      continue;
+    EraseTexture(handle);++texture_evictions;++texture_soft_evictions;++evicted;
+  }
+  texture_trim_cursor=next==texture_lru.end()?0:*next;
+  if (resident_texture_bytes<=low) texture_soft_pressure=false;
+}
+
 bool ResourceStore::State::AdmitTexture(size_t bytes, uint32_t handle, bool surface,
                                         std::string& error) {
   // Replacing a guest name retires its previous allocation from cache ownership.
@@ -231,7 +260,9 @@ bool ResourceStore::ExchangeResolveImages(const std::shared_ptr<SurfaceResource>
   // GPU operations retain their original objects; only future name resolution changes.
   source->image=b;destination->image=a;
   source->generation=state_->next_generation++;destination->generation=state_->next_generation++;
-  state_->InvalidateBindings();return true;
+  // Neither image is a material binding: surfaces are never cached and
+  // RememberMaterialBinding rejects gpu_produced textures at allocation.
+  return true;
 }
 std::shared_ptr<TextureResource> ResourceStore::FindTexture(uint32_t handle) const {
   auto found=state_->textures.find(handle); return found==state_->textures.end()?nullptr:found->second;
@@ -303,9 +334,19 @@ void ResourceStore::RegisterReflection(const gta4_native::RegisterReflectionTarg
   RegisterNativeReflectionTarget(state_->reflections, next);
 }
 
+void ResourceStore::RequireContentValidation(uint32_t handle) {
+  // New resources are already captured from live bytes on first use. Only
+  // cached CPU sources need a pending exact comparison; membership stays
+  // bounded by the named resource caches and normal dirty/lifetime cleanup.
+  const auto texture=state_->textures.find(handle);
+  if (state_->buffers.contains(handle) || (texture!=state_->textures.end() &&
+      !texture->second->gpu_produced && !texture->second->packed_alias))
+    state_->dirty.insert(handle);
+}
+
 void ResourceStore::Invalidate(uint32_t handle) {
-  state_->InvalidateBindings();
-  state_->preparation.Invalidate(handle);
+  state_->InvalidateBinding(handle);
+  state_->preparation->Invalidate(handle);
   state_->dirty.insert(handle);
   if(state_->virtuals.MarkGuestWrite(handle)) {
     state_->EraseTexture(handle);
@@ -316,19 +357,27 @@ void ResourceStore::Invalidate(uint32_t handle) {
   }
 }
 void ResourceStore::Release(uint32_t handle) {
-  state_->InvalidateBindings();
+  state_->InvalidateBinding(handle);
   state_->EraseTexture(handle); state_->EraseSurface(handle); state_->EraseBuffer(handle);
   state_->virtuals.Erase(handle); state_->font_ids.erase(handle);
   gta4_native::EraseNativeReflectionRegistration(state_->reflections, handle);
   state_->dirty.erase(handle);
 }
+void ResourceStore::InvalidateSceneLifetime(uint32_t handle) {
+  state_->InvalidateBinding(handle); state_->preparation->Invalidate(handle);
+  state_->EraseTexture(handle); state_->EraseSurface(handle); state_->EraseBuffer(handle);
+  // Registrations may already describe the replacement allocation. A lifetime
+  // retirement discards old realizations without erasing that new publication.
+  state_->dirty.erase(handle);
+}
 void ResourceStore::Clear() {
   state_->InvalidateBindings();
-  state_->preparation.Clear();
+  state_->preparation->Clear();
   state_->vertex_conversion_lru.clear();
   state_->vertex_conversion_bytes = state_->vertex_conversion_budget_bytes = 0;
   state_->textures.clear(); state_->surfaces.clear(); state_->buffers.clear();
   state_->texture_lru.clear();
+  state_->texture_soft_pressure=false;state_->texture_trim_cursor=0;
   state_->color_views.clear(); state_->buffer_lru.clear(); state_->font_ids.clear();
   state_->resident_texture_bytes = state_->captured_buffer_bytes = state_->resident_buffer_bytes = 0;
   state_->virtuals.Clear(); state_->reflections.clear(); state_->dirty.clear(); state_->samplers.clear();
@@ -336,9 +385,9 @@ void ResourceStore::Clear() {
 // Accounting follows named cache ownership, not GPU completion. Retained
 // command buffers own evicted generations until the bounded frame ring retires.
 void ResourceStore::State::EraseTexture(uint32_t handle) {
-  InvalidateBindings();
-  preparation.ForgetPublished(handle);
-  preparation.Invalidate(handle);
+  InvalidateBinding(handle);
+  preparation->ForgetPublished(handle);
+  preparation->Invalidate(handle);
   auto found = textures.find(handle);
   if (found == textures.end()) return;
   resident_texture_bytes -= found->second->image.allocatedSize;
@@ -346,6 +395,7 @@ void ResourceStore::State::EraseTexture(uint32_t handle) {
   textures.erase(found);
 }
 void ResourceStore::State::EraseSurface(uint32_t handle) {
+  InvalidateBinding(handle);
   auto found = surfaces.find(handle);
   if (found == surfaces.end()) return;
   gta4_native::GuestSurfaceView view{};
@@ -360,10 +410,11 @@ void ResourceStore::State::EraseSurface(uint32_t handle) {
   surfaces.erase(found);
 }
 void ResourceStore::State::InstallTexture(uint32_t handle, std::shared_ptr<TextureResource> value) {
-  InvalidateBindings();
+  InvalidateBinding(handle);
   EraseTexture(handle);
   texture_lru.push_back(handle);
   value->recency = std::prev(texture_lru.end());
+  value->last_use_ns = frame_time_ns;
   textures.emplace(handle, value);
   resident_texture_bytes += value->image.allocatedSize;
 }
@@ -409,6 +460,7 @@ ResourceStore::VertexConversionStatistics ResourceStore::vertex_conversion_stati
 }
 ResourceStore::TextureCacheStatistics ResourceStore::texture_cache_statistics() const {
   return {state_->resident_texture_bytes, state_->texture_budget, state_->textures.size(),
-          state_->texture_evictions, state_->texture_rejections};
+          state_->texture_evictions, state_->texture_rejections,
+          state_->texture_soft_evictions,state_->texture_maintenance_passes};
 }
 }  // namespace rex::graphics::gta4_metal

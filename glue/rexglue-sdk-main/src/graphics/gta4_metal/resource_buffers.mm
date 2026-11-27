@@ -34,6 +34,7 @@ memory::BaseHeap* ReadableHeap(memory::Memory* memory, uint32_t address, size_t 
 }
 
 std::span<const uint8_t> GuestMemory::Read(uint32_t address, size_t size, bool physical) const {
+  if(const auto* source=CurrentSourceMemory())return source->Read(address,size,physical);
   if (!ReadableHeap(memory_,address,size,physical,false)) return {};
   return {physical ? memory_->TranslatePhysical<const uint8_t*>(address)
                    : memory_->TranslateVirtual<const uint8_t*>(address),size};
@@ -69,7 +70,10 @@ ResourceStore::State::Buffer* ResourceStore::State::CaptureBuffer(uint32_t handl
     auto& cached=found->second;
     const auto range=GetNativeBufferShadowValidationRange(cached.payload.size(),cached.validation_offset);
     auto slice=memory.Read(metadata->guest_address+uint32_t(range.offset),range.length);
-    if (slice.size()==range.length && !std::memcmp(slice.data(),cached.payload.data()+range.offset,range.length)) {
+    // A scene snapshot that deduplicated to the cached owner is the same live
+    // immutable storage; equal addresses need no byte comparison.
+    if (slice.size()==range.length && (slice.data()==cached.payload.data()+range.offset ||
+        !std::memcmp(slice.data(),cached.payload.data()+range.offset,range.length))) {
       cached.validation_offset=range.next_offset;
       TouchBuffer(cached);
       return &cached;
@@ -78,7 +82,12 @@ ResourceStore::State::Buffer* ResourceStore::State::CaptureBuffer(uint32_t handl
   const auto bytes=memory.Read(metadata->guest_address,metadata->guest_size);
   if (bytes.empty()) { error="Unmapped guest buffer payload"; return nullptr; }
   if (matches && found->second.payload.size()==bytes.size() &&
-      !std::memcmp(bytes.data(),found->second.payload.data(),bytes.size())) {
+      (bytes.data()==found->second.payload.data() ||
+       !std::memcmp(bytes.data(),found->second.payload.data(),bytes.size()))) {
+    // Equal in full: keep the scene's current owner, so the next capture
+    // deduplicates to this storage and the comparison above is by address.
+    if (bytes.data()!=found->second.payload.data())
+      if (auto shared=ShareSourceBytes(bytes); shared.owner()) found->second.payload=std::move(shared);
     dirty.erase(handle); TouchBuffer(found->second); return &found->second;
   }
   // Captures can be recreated from guest memory. A full cache must evict an

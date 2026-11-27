@@ -33,10 +33,27 @@ struct LibertyTemporalDraw {
     uint validHistory;
     uint reactive;
     uint uiMode;
-    uint padding0;
+    float reactiveScale;
     uint padding1;
     uint padding2;
 };
+#endif
+"""
+# Appended after the title source, where metal_stdlib is already in scope.
+REACTIVE = """
+#ifdef __air__
+// Reactive = displayed contribution of a translucent draw (color
+// instability), never motion validity: opaque draws write 0 and missing
+// motion is completed later from expected previous depth.
+inline float libertyReactiveContribution(constant LibertyTemporalDraw& temporal, float4 color) {
+    if(temporal.reactive==0u) return 0.0f;
+    color=select(clamp(color,0.0f,65504.0f),float4(0),!isfinite(color));
+    float contribution=1.0f;
+    if(temporal.reactive==1u) contribution=color.a;
+    if(temporal.reactive==2u) contribution=max(max(color.r,color.g),color.b);
+    if(temporal.reactive==3u) contribution=max(max(color.r,color.g),color.b)*color.a;
+    return clamp(contribution,0.0f,1.0f)*clamp(temporal.reactiveScale,0.0f,1.0f);
+}
 #endif
 """
 
@@ -125,7 +142,7 @@ fragment PixelShaderOutput shaderMain(Interpolators input [[stage_in]],bool iFac
     if(valid) velocity=(input.libertyPreviousClip.xy/input.libertyPreviousClip.w-input.libertyCurrentClip.xy/input.libertyCurrentClip.w)*temporal.inputExtent*float2(0.5f,-0.5f);
     valid=valid && all(isfinite(velocity)) && all(abs(velocity)<=65504.0f);
     result.libertyMotion=valid?velocity:float2(0);
-    result.libertyReactive=(!valid || temporal.reactive)?1.0f:0.0f;
+    result.libertyReactive=libertyReactiveContribution(temporal,{"result.oC0" if re.search(r"float4 oC0", prefix) else "float4(1)"});
     {ui_outputs("result.oC0" if re.search(r"float4 oC0", prefix) else "float4(0)")}
     if(temporal.uiMode==0u) {{
         float previousDepth=valid?input.libertyPreviousClip.z/input.libertyPreviousClip.w:-1.0f;
@@ -140,7 +157,7 @@ fragment PixelShaderOutput shaderMain(Interpolators input [[stage_in]],bool iFac
             PARAMETERS+")",PARAMETERS+",float4 libertyDestination [[color(0)]])",1)
         ui_wrapper=ui_wrapper.replace(ui_outputs("result.oC0"),ui_outputs("result.oC0","libertyDestination.a"))
         wrapper+=ui_wrapper
-    return CONTRACT + prefix + body + wrapper
+    return CONTRACT + prefix + body + REACTIVE + wrapper
 
 
 def transform_override(source: str, stage: int) -> str:
@@ -213,7 +230,7 @@ def transform_override(source: str, stage: int) -> str:
     float2 velocity=float2(0);
     if(valid) velocity=({input_name}.libertyPreviousClip.xy/{input_name}.libertyPreviousClip.w-{input_name}.libertyCurrentClip.xy/{input_name}.libertyCurrentClip.w)*temporal.inputExtent*float2(0.5f,-0.5f);
     valid=valid && all(isfinite(velocity)) && all(abs(velocity)<=65504.0f);
-    result.libertyMotion=valid?velocity:float2(0);result.libertyReactive=(!valid || temporal.reactive)?1.0f:0.0f;
+    result.libertyMotion=valid?velocity:float2(0);result.libertyReactive=libertyReactiveContribution(temporal,{'result.' + color[1] if color else 'float4(1)'});
     {ui_outputs('result.' + color[1] if color else 'float4(0)')}
     if(temporal.uiMode==0u) {{
         float previousDepth=valid?{input_name}.libertyPreviousClip.z/{input_name}.libertyPreviousClip.w:-1.0f;
@@ -227,7 +244,7 @@ def transform_override(source: str, stage: int) -> str:
             parameters+extra+")",parameters+extra+",float4 libertyDestination [[color(0)]])",1)
         ui_wrapper=ui_wrapper.replace(ui_outputs('result.'+color[1]),ui_outputs('result.'+color[1],'libertyDestination.a'))
         wrapper+=ui_wrapper
-    return CONTRACT+result+wrapper
+    return CONTRACT+result+REACTIVE+wrapper
 
 
 def main() -> None:

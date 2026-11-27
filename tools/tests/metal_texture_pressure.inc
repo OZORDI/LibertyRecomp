@@ -129,6 +129,38 @@ static void ExerciseTexturePressure(const std::shared_ptr<rex::ui::metal::MetalC
         pinned.texture_cache_statistics().rejections == 1, "Pinned pressure counters incorrect");
   pinned.Clear(); target.reset(); render_surface.reset(); replacement_surface.reset();
 
+  // Proactive trimming uses real elapsed time, not frame counts. The hot
+  // working set survives a high-FPS loading window; cold assets drain toward
+  // a low-water target before the next demand allocation reaches the hard cap.
+  ResourceStore proactive(context,guest,ResourceStore::kDefaultBufferCaptureBudget,unit*8);
+  proactive.BeginFrame(1000000000ull);
+  for (uint32_t handle=1;handle<=8;++handle) load(proactive,handle,uint8_t(handle));
+  proactive.BeginFrame(5000000000ull);
+  Check(proactive.texture_cache_statistics().soft_evictions==0,
+      "Proactive trim evicted a recent working set");
+  auto recent=proactive.Texture(1,fetch,commands,[]{},error);
+  Check(bool(recent),error);const auto recent_generation=recent->generation;recent.reset();
+  proactive.BeginFrame(7000000000ull);
+  const auto trimmed=proactive.texture_cache_statistics();
+  Check(trimmed.soft_evictions==1 && trimmed.bytes==unit*7 && !proactive.FindTexture(2) &&
+      proactive.FindTexture(1)->generation==recent_generation,
+      "Hysteresis failed to preserve a hot texture or reach its low-water target");
+  proactive.BeginFrame(8000000000ull);
+  Check(proactive.texture_cache_statistics().soft_evictions==1,
+      "Proactive trim kept evicting below its low-water target");
+  proactive.Clear();
+  ResourceStore bounded(context,guest,ResourceStore::kDefaultBufferCaptureBudget,unit*1024);
+  bounded.BeginFrame(1000000000ull);
+  for (uint32_t handle=1;handle<=1024;++handle) load(bounded,handle,uint8_t(handle));
+  bounded.BeginFrame(7000000000ull);
+  Check(bounded.texture_cache_statistics().soft_evictions==64,
+      "One maintenance pass exceeded its bounded eviction work");
+  bounded.BeginFrame(7000000001ull);
+  Check(bounded.texture_cache_statistics().soft_evictions==128 && bounded.texture_bytes()==unit*896,
+      "Bounded maintenance failed to resume toward the low-water target");
+  bounded.Clear();
+  std::puts("metal_proactive_pressure=passed hysteresis=true hot_working_set=true max_evictions=64 queued_gpu_ownership=true");
+
   // Every cache generation has been dropped before submission. Metal must
   // retain the exact images and staging data referenced by these encoded blits.
   [commands commit]; [commands waitUntilCompleted];

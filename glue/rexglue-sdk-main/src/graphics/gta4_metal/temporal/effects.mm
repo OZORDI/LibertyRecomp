@@ -1,3 +1,4 @@
+#include "../scene_native_pass.h"
 #include "effects.h"
 #import <MetalFX/MetalFX.h>
 #include <algorithm>
@@ -9,6 +10,135 @@
 
 namespace rex::graphics::gta4_metal::temporal {
 namespace {
+// Snapshot all effect bindings and quality/history parameters. Later producer
+// updates to the reusable MetalFX object cannot change an already published pass.
+class TemporalScalerWork final : public SceneFrameWork {
+ public:
+  id<MTLFXTemporalScaler> effect;
+  decltype(((id<MTLFXTemporalScaler>)nil).exposureTexture) exposureTexture;
+  decltype(((id<MTLFXTemporalScaler>)nil).inputContentWidth) inputContentWidth;
+  decltype(((id<MTLFXTemporalScaler>)nil).inputContentHeight) inputContentHeight;
+  decltype(((id<MTLFXTemporalScaler>)nil).colorTexture) colorTexture;
+  decltype(((id<MTLFXTemporalScaler>)nil).depthTexture) depthTexture;
+  decltype(((id<MTLFXTemporalScaler>)nil).motionTexture) motionTexture;
+  decltype(((id<MTLFXTemporalScaler>)nil).reactiveMaskTexture) reactiveMaskTexture;
+  decltype(((id<MTLFXTemporalScaler>)nil).outputTexture) outputTexture;
+  decltype(((id<MTLFXTemporalScaler>)nil).jitterOffsetX) jitterOffsetX;
+  decltype(((id<MTLFXTemporalScaler>)nil).jitterOffsetY) jitterOffsetY;
+  decltype(((id<MTLFXTemporalScaler>)nil).motionVectorScaleX) motionVectorScaleX;
+  decltype(((id<MTLFXTemporalScaler>)nil).motionVectorScaleY) motionVectorScaleY;
+  decltype(((id<MTLFXTemporalScaler>)nil).preExposure) preExposure;
+  decltype(((id<MTLFXTemporalScaler>)nil).depthReversed) depthReversed;
+  decltype(((id<MTLFXTemporalScaler>)nil).reset) reset;
+  explicit TemporalScalerWork(id<MTLFXTemporalScaler> value) : effect(value) {
+    exposureTexture=value.exposureTexture;
+    inputContentWidth=value.inputContentWidth;
+    inputContentHeight=value.inputContentHeight;
+    colorTexture=value.colorTexture;
+    depthTexture=value.depthTexture;
+    motionTexture=value.motionTexture;
+    reactiveMaskTexture=value.reactiveMaskTexture;
+    outputTexture=value.outputTexture;
+    jitterOffsetX=value.jitterOffsetX;
+    jitterOffsetY=value.jitterOffsetY;
+    motionVectorScaleX=value.motionVectorScaleX;
+    motionVectorScaleY=value.motionVectorScaleY;
+    preExposure=value.preExposure;
+    depthReversed=value.depthReversed;
+    reset=value.reset;
+  }
+  SceneWorkKind kind() const noexcept override {return SceneWorkKind::kTemporal;}
+  size_t owned_bytes() const noexcept override {return sizeof(*this);}
+  bool Encode(const SceneFrameExecution& context,std::string& error) const override {
+    if (!effect || !context.commands) {error="Owned MetalFX execution context is absent";return false;}
+    effect.exposureTexture=exposureTexture;
+    effect.inputContentWidth=inputContentWidth;
+    effect.inputContentHeight=inputContentHeight;
+    effect.colorTexture=colorTexture;
+    effect.depthTexture=depthTexture;
+    effect.motionTexture=motionTexture;
+    effect.reactiveMaskTexture=reactiveMaskTexture;
+    effect.outputTexture=outputTexture;
+    effect.jitterOffsetX=jitterOffsetX;
+    effect.jitterOffsetY=jitterOffsetY;
+    effect.motionVectorScaleX=motionVectorScaleX;
+    effect.motionVectorScaleY=motionVectorScaleY;
+    effect.preExposure=preExposure;
+    effect.depthReversed=depthReversed;
+    effect.reset=reset;
+    [effect encodeToCommandBuffer:context.commands];return true;
+  }
+};
+
+// Snapshot all effect bindings and quality/history parameters. Later producer
+// updates to the reusable MetalFX object cannot change an already published pass.
+class FrameInterpolatorWork final : public SceneFrameWork {
+ public:
+  id<MTLFXFrameInterpolator> effect;
+  decltype(((id<MTLFXFrameInterpolator>)nil).colorTexture) colorTexture;
+  decltype(((id<MTLFXFrameInterpolator>)nil).prevColorTexture) prevColorTexture;
+  decltype(((id<MTLFXFrameInterpolator>)nil).depthTexture) depthTexture;
+  decltype(((id<MTLFXFrameInterpolator>)nil).motionTexture) motionTexture;
+  decltype(((id<MTLFXFrameInterpolator>)nil).outputTexture) outputTexture;
+  decltype(((id<MTLFXFrameInterpolator>)nil).uiTexture) uiTexture;
+  decltype(((id<MTLFXFrameInterpolator>)nil).uiTextureComposited) uiTextureComposited;
+  decltype(((id<MTLFXFrameInterpolator>)nil).motionVectorScaleX) motionVectorScaleX;
+  decltype(((id<MTLFXFrameInterpolator>)nil).motionVectorScaleY) motionVectorScaleY;
+  decltype(((id<MTLFXFrameInterpolator>)nil).jitterOffsetX) jitterOffsetX;
+  decltype(((id<MTLFXFrameInterpolator>)nil).jitterOffsetY) jitterOffsetY;
+  decltype(((id<MTLFXFrameInterpolator>)nil).deltaTime) deltaTime;
+  decltype(((id<MTLFXFrameInterpolator>)nil).nearPlane) nearPlane;
+  decltype(((id<MTLFXFrameInterpolator>)nil).farPlane) farPlane;
+  decltype(((id<MTLFXFrameInterpolator>)nil).fieldOfView) fieldOfView;
+  decltype(((id<MTLFXFrameInterpolator>)nil).aspectRatio) aspectRatio;
+  decltype(((id<MTLFXFrameInterpolator>)nil).depthReversed) depthReversed;
+  decltype(((id<MTLFXFrameInterpolator>)nil).shouldResetHistory) shouldResetHistory;
+  explicit FrameInterpolatorWork(id<MTLFXFrameInterpolator> value) : effect(value) {
+    colorTexture=value.colorTexture;
+    prevColorTexture=value.prevColorTexture;
+    depthTexture=value.depthTexture;
+    motionTexture=value.motionTexture;
+    outputTexture=value.outputTexture;
+    uiTexture=value.uiTexture;
+    uiTextureComposited=value.uiTextureComposited;
+    motionVectorScaleX=value.motionVectorScaleX;
+    motionVectorScaleY=value.motionVectorScaleY;
+    jitterOffsetX=value.jitterOffsetX;
+    jitterOffsetY=value.jitterOffsetY;
+    deltaTime=value.deltaTime;
+    nearPlane=value.nearPlane;
+    farPlane=value.farPlane;
+    fieldOfView=value.fieldOfView;
+    aspectRatio=value.aspectRatio;
+    depthReversed=value.depthReversed;
+    shouldResetHistory=value.shouldResetHistory;
+  }
+  SceneWorkKind kind() const noexcept override {return SceneWorkKind::kTemporal;}
+  size_t owned_bytes() const noexcept override {return sizeof(*this);}
+  bool Encode(const SceneFrameExecution& context,std::string& error) const override {
+    if (!effect || !context.commands) {error="Owned MetalFX execution context is absent";return false;}
+    effect.colorTexture=colorTexture;
+    effect.prevColorTexture=prevColorTexture;
+    effect.depthTexture=depthTexture;
+    effect.motionTexture=motionTexture;
+    effect.outputTexture=outputTexture;
+    effect.uiTexture=uiTexture;
+    effect.uiTextureComposited=uiTextureComposited;
+    effect.motionVectorScaleX=motionVectorScaleX;
+    effect.motionVectorScaleY=motionVectorScaleY;
+    effect.jitterOffsetX=jitterOffsetX;
+    effect.jitterOffsetY=jitterOffsetY;
+    effect.deltaTime=deltaTime;
+    effect.nearPlane=nearPlane;
+    effect.farPlane=farPlane;
+    effect.fieldOfView=fieldOfView;
+    effect.aspectRatio=aspectRatio;
+    effect.depthReversed=depthReversed;
+    effect.shouldResetHistory=shouldResetHistory;
+    [effect encodeToCommandBuffer:context.commands];return true;
+  }
+};
+
 constexpr size_t kMaximumOwnedBytes = 1024u * 1024u * 1024u;
 struct FailureState {
   std::atomic<uint64_t> count{0};
@@ -93,9 +223,12 @@ bool CommonInputs(id<MTLCommandBuffer> commands, const Inputs& in, const Frame& 
       (!interpolation && c.method == Method::kTaa &&
        !TextureMatches(in.previous_depth, device, MTLPixelFormatR32Float,
                        c.input_width, c.input_height, MTLTextureUsageShaderRead)) ||
-      (!interpolation && c.method == Method::kMetalFx && in.exposure &&
+      (!interpolation && in.exposure &&
        !TextureMatches(in.exposure, device, MTLPixelFormatR16Float, 1, 1,
-                       MTLTextureUsageShaderRead))) {
+                       MTLTextureUsageShaderRead)) ||
+      (!interpolation && in.quality &&
+       !TextureMatches(in.quality, device, MTLPixelFormatR8Unorm, c.input_width,
+                       c.input_height, MTLTextureUsageShaderRead))) {
     error = "temporal input device, extent, format, usage or tracking mismatch";
     return false;
   }
@@ -114,25 +247,18 @@ struct alignas(16) TaaConstants {
   std::array<float, 2> jitter{};
   float near_plane = 0.1f, far_plane = 1000.0f, history_weight = 0.9f, previous_pre_exposure = 1;
   float current_pre_exposure = 1;
-  uint32_t reset = 1, reversed = 0, padding = 0;
+  uint32_t reset = 1, reversed = 0, flags = 0;
   float previous_near_plane = 0.1f, previous_far_plane = 1000.0f;
   std::array<float, 2> padding2{};
 };
 static_assert(sizeof(TaaConstants) == 4 * 16);
-bool Copy(id<MTLBlitCommandEncoder> encoder, id<MTLTexture> source, id<MTLTexture> destination) {
-  if (!encoder || !source || !destination || source == destination ||
+bool Copy(NativeBlitPass& encoder, id<MTLTexture> source, id<MTLTexture> destination) {
+  if (!source || !destination || source == destination ||
       source.width != destination.width || source.height != destination.height ||
       source.pixelFormat != destination.pixelFormat)
     return false;
-  [encoder copyFromTexture:source
-               sourceSlice:0
-               sourceLevel:0
-              sourceOrigin:MTLOriginMake(0, 0, 0)
-                sourceSize:MTLSizeMake(source.width, source.height, 1)
-                 toTexture:destination
-          destinationSlice:0
-          destinationLevel:0
-         destinationOrigin:MTLOriginMake(0, 0, 0)];
+  encoder.CopyTexture(source,0,0,MTLOriginMake(0,0,0),MTLSizeMake(source.width,source.height,1),
+      destination,0,0,MTLOriginMake(0,0,0));
   return true;
 }
 }  // namespace
@@ -155,7 +281,8 @@ Capabilities QueryCapabilities(id<MTLDevice> device) {
 }
 struct AntiAliasing::State {
   struct Slot {
-    id<MTLTexture> color = nil, depth = nil, exposure = nil;
+    // lock: native TAA thin-feature lock history (R8), see liberty_temporal_aa.
+    id<MTLTexture> color = nil, depth = nil, exposure = nil, lock = nil;
     __weak id<MTLCommandBuffer> owner = nil;
     std::weak_ptr<void> lease;
   };
@@ -265,8 +392,10 @@ bool AntiAliasing::Configure(id<MTLDevice> device, id<MTLLibrary> library, Confi
       };
       if (!add(MTLPixelFormatRGBA16Float, c.output_width, c.output_height, output_usage) ||
           (c.method == Method::kTaa &&
-           !add(MTLPixelFormatR32Float, c.output_width, c.output_height,
-                MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite)) ||
+           (!add(MTLPixelFormatR32Float, c.output_width, c.output_height,
+                 MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite) ||
+            !add(MTLPixelFormatR8Unorm, c.output_width, c.output_height,
+                 MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite))) ||
           (c.method == Method::kMetalFx &&
            !add(MTLPixelFormatR16Float, 1, 1, MTLTextureUsageShaderRead))) {
         error = "temporal owned-texture budget cannot hold complete history";
@@ -289,6 +418,10 @@ bool AntiAliasing::Configure(id<MTLDevice> device, id<MTLLibrary> library, Confi
                               MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite,
                               @"Liberty TAA history depth", budget, next->owned, error);
         if (!slot.depth) return false;
+        slot.lock = Allocate(device, MTLPixelFormatR8Unorm, c.output_width, c.output_height,
+                             MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite,
+                             @"Liberty TAA thin-feature locks", budget, next->owned, error);
+        if (!slot.lock) return false;
       }
     }
     state_ = std::move(next);
@@ -372,21 +505,10 @@ bool AntiAliasing::Encode(id<MTLCommandBuffer> commands, const Inputs& in, const
       auto exposure = [s.device newBufferWithBytes:exposure_bytes.data()
                                             length:exposure_bytes.size()
                                            options:MTLResourceStorageModeShared];
-      auto transfer = [commands blitCommandEncoder];
-      if (!exposure || !transfer) {
-        error = "temporal exposure upload allocation failed";
-        return false;
-      }
-      [transfer copyFromBuffer:exposure
-                  sourceOffset:0
-             sourceBytesPerRow:256
-           sourceBytesPerImage:256
-                    sourceSize:MTLSizeMake(1, 1, 1)
-                     toTexture:slot.exposure
-              destinationSlice:0
-              destinationLevel:0
-             destinationOrigin:MTLOriginMake(0, 0, 0)];
-      [transfer endEncoding];
+      if (!exposure) {error="temporal exposure upload allocation failed";return false;}
+      NativeBlitPass transfer(SceneWorkKind::kTemporal);
+      transfer.Upload(exposure,0,256,256,MTLSizeMake(1,1,1),slot.exposure,0,0,MTLOriginMake(0,0,0));
+      if (!transfer.Submit(commands,error)) return false;
       scaler.exposureTexture = slot.exposure;
       }
       scaler.inputContentWidth = s.config.input_width;
@@ -403,7 +525,7 @@ bool AntiAliasing::Encode(id<MTLCommandBuffer> commands, const Inputs& in, const
       scaler.preExposure = frame.pre_exposure;
       scaler.depthReversed = s.config.depth_reversed;
       scaler.reset = decision.reset;
-      [scaler encodeToCommandBuffer:commands];
+      if (!SubmitSceneFrameWork(commands,std::make_shared<const TemporalScalerWork>(scaler),error)) return false;
     } else {
       TaaConstants c;
       c.extent = {s.config.input_width, s.config.input_height};
@@ -418,31 +540,35 @@ bool AntiAliasing::Encode(id<MTLCommandBuffer> commands, const Inputs& in, const
       const auto& previous_frame = decision.reset ? frame : s.history.previous();
       c.previous_near_plane = previous_frame.near_plane;
       c.previous_far_plane = previous_frame.far_plane;
-      auto encoder = [commands computeCommandEncoder];
-      if (!encoder) {
-        error = "native TAA encoder creation failed";
-        return false;
-      }
-      encoder.label = @"Liberty TAA reprojection and disocclusion";
-      [encoder setComputePipelineState:s.taa];
+      c.flags = (in.quality ? 1u : 0u) | (in.exposure ? 2u : 0u) | 4u;
+      NativeComputePass work;
+      work.label = @"Liberty TAA reprojection and disocclusion";
+      work.pipeline=s.taa;
       const auto& prior = s.slots[s.previous];
-      std::array<id<MTLTexture>, 9> textures{in.color,
-                                             in.depth,
-                                             in.motion,
-                                             in.reactive,
-                                             decision.reset ? in.color : prior.color,
-                                             decision.reset ? in.depth : prior.depth,
-                                             slot.color,
-                                             slot.depth,
-                                             in.previous_depth};
-      [encoder setTextures:textures.data() withRange:NSMakeRange(0, textures.size())];
-      [encoder setBytes:&c length:sizeof(c) atIndex:0];
+      // Optional quality/exposure slots alias a bound input when absent; the
+      // kernel ignores them unless the corresponding flag is set.
+      std::array<id<MTLTexture>, 13> textures{in.color,
+                                              in.depth,
+                                              in.motion,
+                                              in.reactive,
+                                              decision.reset ? in.color : prior.color,
+                                              decision.reset ? in.depth : prior.depth,
+                                              slot.color,
+                                              slot.depth,
+                                              in.previous_depth,
+                                              in.quality ? in.quality : in.reactive,
+                                              in.exposure ? in.exposure : in.reactive,
+                                              // A reset history has no locks; the
+                                              // kernel never reads slot 11 then.
+                                              decision.reset ? in.reactive : prior.lock,
+                                              slot.lock};
+      for (size_t index=0;index<textures.size();++index) work.inputs.TextureAt(textures[index],index);
+      work.inputs.BytesAt(&c,sizeof(c),0);
       const NSUInteger width = s.taa.threadExecutionWidth,
                        height = std::max<NSUInteger>(
                            1, std::min<NSUInteger>(8, s.taa.maxTotalThreadsPerThreadgroup / width));
-      [encoder dispatchThreads:MTLSizeMake(s.config.input_width, s.config.input_height, 1)
-          threadsPerThreadgroup:MTLSizeMake(width, height, 1)];
-      [encoder endEncoding];
+      work.grid=MTLSizeMake(s.config.input_width, s.config.input_height, 1);work.group=MTLSizeMake(width, height, 1);
+      if (!work.Submit(commands,error)) {return false;}
     }
     s.queue = commands.commandQueue;
     slot.owner = commands;
@@ -628,38 +754,30 @@ bool FrameInterpolation::Encode(id<MTLCommandBuffer> commands, const Inputs& in,
       error = "interpolation source aliases an output slot";
       return false;
     }
-    auto copy = [commands blitCommandEncoder];
-    if (!copy) {
-      error = "frame interpolation snapshot encoder failed";
-      return false;
-    }
+    NativeBlitPass copy(SceneWorkKind::kTemporal);
     copy.label = @"Liberty immutable frame-generation inputs";
     const bool overlay = ui_input.mode == UiMode::kPremultipliedOverlay;
     const bool copied =
         Copy(copy, in.color, slot.scene) && (overlay || Copy(copy, ui ? ui : in.color, slot.real));
-    [copy endEncoding];
+
     if (!copied) {
       error = "frame interpolation snapshot mismatch";
       return false;
     }
+    if (!copy.Submit(commands,error)) return false;
     if (overlay) {
-      auto encoder = [commands computeCommandEncoder];
-      if (!encoder) {
-        error = "temporal UI composition encoder failed";
-        return false;
-      }
-      encoder.label = @"Liberty current UI composition";
-      [encoder setComputePipelineState:s.composite];
-      [encoder setTexture:slot.scene atIndex:0];
-      [encoder setTexture:ui atIndex:1];
-      [encoder setTexture:slot.real atIndex:2];
+      NativeComputePass work;
+      work.label = @"Liberty current UI composition";
+      work.pipeline=s.composite;
+      work.inputs.TextureAt(slot.scene,0);
+      work.inputs.TextureAt(ui,1);
+      work.inputs.TextureAt(slot.real,2);
       const NSUInteger w = s.composite.threadExecutionWidth,
                        h = std::max<NSUInteger>(
                            1,
                            std::min<NSUInteger>(8, s.composite.maxTotalThreadsPerThreadgroup / w));
-      [encoder dispatchThreads:MTLSizeMake(s.config.output_width, s.config.output_height, 1)
-          threadsPerThreadgroup:MTLSizeMake(w, h, 1)];
-      [encoder endEncoding];
+      work.grid=MTLSizeMake(s.config.output_width, s.config.output_height, 1);work.group=MTLSizeMake(w, h, 1);
+      if (!work.Submit(commands,error)) {return false;}
     }
     fx.colorTexture = slot.scene;
     fx.prevColorTexture = decision.reset ? slot.scene : s.slots[s.previous].scene;
@@ -681,24 +799,18 @@ bool FrameInterpolation::Encode(id<MTLCommandBuffer> commands, const Inputs& in,
     fx.aspectRatio = frame.aspect;
     fx.depthReversed = s.config.depth_reversed;
     fx.shouldResetHistory = decision.reset;
-    [fx encodeToCommandBuffer:commands];
+    if (!SubmitSceneFrameWork(commands,std::make_shared<const FrameInterpolatorWork>(fx),error)) return false;
     if (overlay && !decision.reset) {
-      auto encoder = [commands computeCommandEncoder];
-      if (!encoder) {
-        s.history.Reset();
-        error = "generated-frame UI encoder failed";
-        return false;
-      }
-      encoder.label = @"Liberty UI after frame interpolation";
-      [encoder setComputePipelineState:s.overlay];
-      [encoder setTexture:slot.generated atIndex:0];
-      [encoder setTexture:ui atIndex:1];
+      NativeComputePass work;
+      work.label = @"Liberty UI after frame interpolation";
+      work.pipeline=s.overlay;
+      work.inputs.TextureAt(slot.generated,0);
+      work.inputs.TextureAt(ui,1);
       const NSUInteger w = s.overlay.threadExecutionWidth,
                        h = std::max<NSUInteger>(
                            1, std::min<NSUInteger>(8, s.overlay.maxTotalThreadsPerThreadgroup / w));
-      [encoder dispatchThreads:MTLSizeMake(s.config.output_width, s.config.output_height, 1)
-          threadsPerThreadgroup:MTLSizeMake(w, h, 1)];
-      [encoder endEncoding];
+      work.grid=MTLSizeMake(s.config.output_width, s.config.output_height, 1);work.group=MTLSizeMake(w, h, 1);
+      if (!work.Submit(commands,error)) {s.history.Reset();return false;}
     }
     s.queue = commands.commandQueue;
     slot.owner = commands;

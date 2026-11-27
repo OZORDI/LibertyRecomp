@@ -9,6 +9,16 @@
 
 namespace rex::graphics::gta4_metal {
 namespace {
+class DecodeQosDependency {
+ public:
+  explicit DecodeQosDependency(pthread_t thread) : override_(thread
+      ? pthread_override_qos_class_start_np(thread,QOS_CLASS_USER_INITIATED,0) : nullptr) {}
+  ~DecodeQosDependency() { if (override_) pthread_override_qos_class_end_np(override_); }
+  DecodeQosDependency(const DecodeQosDependency&) = delete;
+  DecodeQosDependency& operator=(const DecodeQosDependency&) = delete;
+ private:
+  pthread_override_t override_;
+};
 constexpr size_t kPreparationBudget = 128u * 1024u * 1024u;
 constexpr size_t kStagingBudget = 64u * 1024u * 1024u;
 const FormatInfo* HostFormat(const TextureInfo& info) {
@@ -44,18 +54,36 @@ TexturePreparation::~TexturePreparation() {
   wake_.notify_all();
   for (auto& worker : workers_) if (worker.joinable()) worker.join();
 }
-void TexturePreparation::Prefetch(uint32_t handle, const xenos::xe_gpu_texture_fetch_t& fetch, GuestMemory memory) {
-  if (auto found = pending_.find(handle); found != pending_.end()) {
-    if (gta4_native::NativeTextureImageFetchEqual(found->second->fetch, fetch)) return;
+void TexturePreparation::Prefetch(uint32_t handle,const xenos::xe_gpu_texture_fetch_t& fetch,GuestMemory memory) {
+  if (auto found=pending_.find(handle);found!=pending_.end()) {
+    if (gta4_native::NativeTextureImageFetchEqual(found->second->fetch,fetch)) return;
     Invalidate(handle);
   }
-  if (!handle || pending_.size() >= 32) return;
-  auto job = std::make_shared<Job>(); job->fetch = fetch;job->frame=frame_;
+  if (!handle || pending_.size()>=32) return;
+  try {
+    std::string error;
+    if (auto job=Capture(handle,fetch,memory,false,true,error)) pending_.emplace(handle,std::move(job));
+  } catch (...) {} // Speculation is optional. Required publication has an explicit error path.
+}
+std::shared_ptr<TexturePreparation::Job> TexturePreparation::CaptureRequired(uint32_t handle,
+    const xenos::xe_gpu_texture_fetch_t& fetch,GuestMemory memory,bool asynchronous,std::string& error) {
+  try {
+    return Capture(handle,fetch,memory,true,asynchronous,error);
+  } catch (const std::exception& exception) {error=exception.what();return {};}
+  catch (...) {error="Required texture snapshot allocation failed";return {};}
+}
+std::shared_ptr<TexturePreparation::Job> TexturePreparation::Capture(uint32_t handle,
+    const xenos::xe_gpu_texture_fetch_t& fetch,GuestMemory memory,bool required,bool asynchronous,std::string& error) {
+  const auto reject=[&](const char* message)->std::shared_ptr<Job> {error=message;return {};};
+  if (!handle) return reject("Texture snapshot has no resource identity");
+  auto job = std::make_shared<Job>();job->fetch=fetch;job->frame=frame_;
+  job->required=required;job->scheduled=asynchronous;
+  std::vector<Mip> mips;
   auto& info = job->info;
   if (!TextureInfo::Prepare(fetch, &info) || info.mip_min_level > info.mip_max_level ||
       info.mip_max_level >= xenos::kTextureMaxMips || info.width >= 16384 || info.height >= 16384 ||
       ResourceStore::TextureFormat(info.format) == MTLPixelFormatInvalid ||
-      ResourceStore::TextureFormat(info.format) == MTLPixelFormatDepth32Float_Stencil8) return;
+      ResourceStore::TextureFormat(info.format) == MTLPixelFormatDepth32Float_Stencil8) return reject("Texture source layout or preparation quota is unsupported");
   const bool volume = info.dimension == xenos::DataDimension::k3D;
   const uint32_t layers = volume ? 1 : info.dimension == xenos::DataDimension::kCube ? 6 : info.is_stacked ? info.depth + 1 : 1;
   const auto layout = texture_util::GetGuestTextureLayout(info.dimension, info.pitch >> 5,
@@ -75,55 +103,69 @@ void TexturePreparation::Prefetch(uint32_t handle, const xenos::xe_gpu_texture_f
     auto source = memory.Read(address, guest_level.level_data_extent_bytes, true);
     size_t row = 0, image = 0;
     const size_t size = SliceSize(info, mip, row, image);
-    if (source.empty() || !size || size > kStagingBudget || layers > kPreparationBudget / size) return;
+    if (source.empty() || !size || size > kStagingBudget || layers > kPreparationBudget / size) return reject("Texture source layout or preparation quota is unsupported");
     const size_t decoded = size * layers;
     if (source.size() > kPreparationBudget - decoded ||
-        job->reserved > kPreparationBudget - decoded - source.size()) return;
+        job->reserved > kPreparationBudget - decoded - source.size()) return reject("Texture source layout or preparation quota is unsupported");
     job->reserved += decoded + source.size();
-    job->mips.push_back(std::move(mip)); sources.push_back(source);
+    mips.push_back(std::move(mip)); sources.push_back(source);
   }
-  {
-    std::lock_guard lock(mutex_);
-    if (job->reserved > kPreparationBudget - pending_bytes_) return;
-    pending_bytes_ += job->reserved;
-  }
-  // Copy on the serialized command owner. No worker reads these guest spans.
-  for (size_t i = 0; i < sources.size(); ++i)
-    job->mips[i].source.assign(sources[i].begin(), sources[i].end());
-  pending_.emplace(handle, job);
-  { std::lock_guard lock(mutex_); queue_.push_back(job); }
-  ++statistics_.queued; wake_.notify_one();
-}
-std::shared_ptr<TexturePreparation::Job> TexturePreparation::Take(uint32_t handle,
-    const xenos::xe_gpu_texture_fetch_t& fetch,GuestMemory memory) {
-  auto found = pending_.find(handle);
-  if (found == pending_.end()) { ++statistics_.inline_decodes; return {}; }
-  if (!gta4_native::NativeTextureImageFetchEqual(found->second->fetch, fetch)) {
-    Invalidate(handle); ++statistics_.inline_decodes; return {};
-  }
-  auto job = found->second;
-  if(job->frame!=frame_&&!SourcesMatch(job->mips,memory)){
-    ++statistics_.stale_jobs;Invalidate(handle);++statistics_.inline_decodes;return {};
-  }
-  { std::unique_lock lock(job->mutex);
-    if (job->complete) ++statistics_.ready;
-    else { ++statistics_.waited; job->wake.wait(lock, [&] { return job->complete; }); }
-  }
-  pending_.erase(found);
-  { std::lock_guard lock(mutex_); pending_bytes_ -= job->reserved; job->reserved = 0; }
+  job->reservation=preparation_budget_->Acquire(job->reserved);
+  if (!job->reservation) return reject("Texture preparation ownership quota is exhausted");
+  for (size_t i=0;i<sources.size();++i)
+    mips[i].source.assign(sources[i].begin(),sources[i].end());
+  job->mips=std::make_shared<const std::vector<Mip>>(std::move(mips));
+  if (asynchronous) {
+    {std::lock_guard lock(mutex_);queue_.Push(job);}
+    ++statistics_.queued;wake_.notify_one();
+  } else ++statistics_.inline_decodes;
   return job;
 }
-bool TexturePreparation::Wait(const std::shared_ptr<Job>& job, std::string& error) {
-  error = job->error; return error.empty() && !job->cancelled;
+
+std::shared_ptr<TexturePreparation::Job> TexturePreparation::TakeForPublication(uint32_t handle,
+    const xenos::xe_gpu_texture_fetch_t& fetch,GuestMemory memory) {
+  auto found=pending_.find(handle);
+  if (found==pending_.end()) return {};
+  auto job=found->second;
+  if (!gta4_native::NativeTextureImageFetchEqual(job->fetch,fetch) ||
+      ((CurrentSourceMemory() || job->frame != frame_) && !SourcesMatch(*job->mips,memory))) {
+    ++statistics_.stale_jobs;Invalidate(handle);return {};
+  }
+  pending_.erase(found);
+  Require(job);
+  return job;
+}
+void TexturePreparation::Require(const std::shared_ptr<Job>& job) {
+  if (!job) return;
+  job->required.store(true,std::memory_order_release);
+  {std::lock_guard lock(mutex_);statistics_.demand_promotions+=queue_.Promote(job);}
+  wake_.notify_one();
+}
+bool TexturePreparation::Wait(const std::shared_ptr<Job>& job,std::string& error) {
+  if (!job) {error="Missing owned texture preparation";return false;}
+  std::unique_lock lock(job->mutex);
+  if (!job->scheduled && !job->complete) {
+    try {Decode(*job);} catch (const std::exception& e) {job->error=e.what();}
+    catch (...) {job->error="Required texture decode failed";}
+    job->complete=true;
+  }
+  if (job->complete) ++statistics_.ready;
+  else {
+    ++statistics_.waited;lock.unlock();Require(job);
+    pthread_t executing=nullptr;
+    {std::lock_guard queue_lock(mutex_);executing=job->executing;}
+    DecodeQosDependency dependency(executing);
+    lock.lock();job->wake.wait(lock,[&]{return job->complete;});
+  }
+  error=job->error;
+  if (job->cancelled && error.empty()) error="Owned texture decode was cancelled";
+  return error.empty() && !job->cancelled;
 }
 void TexturePreparation::Invalidate(uint32_t handle) {
   auto found = pending_.find(handle); if (found == pending_.end()) return;
   const auto job = found->second;
   { std::lock_guard lock(job->mutex);
     job->cancelled = true;
-    if (job->complete) {
-      std::lock_guard budget_lock(mutex_); pending_bytes_ -= job->reserved; job->reserved = 0;
-    }
   }
   pending_.erase(found);
 }
@@ -142,14 +184,18 @@ bool TexturePreparation::SourcesMatch(const std::vector<Mip>& mips,GuestMemory m
   if(mips.empty())return false;
   for(const auto& mip:mips){
     const auto live=memory.Read(mip.address,mip.source.size(),true);
-    if(live.size()!=mip.source.size()||std::memcmp(live.data(),mip.source.data(),live.size()))return false;
+    if (live.size() != mip.source.size()) return false;
+    // SourceMemory returns slices of immutable scene assets on the worker.
+    // Equal slice addresses have identical bytes while both owners are live.
+    if (live.data() != mip.source.data() &&
+        std::memcmp(live.data(), mip.source.data(), live.size()) != 0) return false;
   }
   return true;
 }
 bool TexturePreparation::MatchesPublished(uint32_t handle,const xenos::xe_gpu_texture_fetch_t& fetch,GuestMemory memory){
   const auto old=published_.find(handle);
-  if(old==published_.end()||!gta4_native::NativeTextureImageFetchEqual(old->second.fetch,fetch)||!SourcesMatch(old->second.mips,memory))return false;
-  old->second.frame=frame_;++statistics_.unchanged_writes;return true;
+  if(old==published_.end()||!gta4_native::NativeTextureImageFetchEqual(old->second.fetch,fetch)||!SourcesMatch(*old->second.mips,memory))return false;
+  old->second.last_use=++published_use_;++statistics_.unchanged_writes;return true;
 }
 void TexturePreparation::ForgetPublished(uint32_t handle){
   if(const auto old=published_.find(handle);old!=published_.end()){
@@ -157,31 +203,45 @@ void TexturePreparation::ForgetPublished(uint32_t handle){
   }
 }
 void TexturePreparation::RememberPublished(uint32_t handle,const std::shared_ptr<Job>& job){
-  constexpr size_t budget=16u*1024u*1024u;
+  RememberPublished(handle,job->fetch,job->mips);
+}
+void TexturePreparation::RememberPublished(uint32_t handle,const xenos::xe_gpu_texture_fetch_t& fetch,
+    std::vector<Mip> mips){
+  RememberPublished(handle,fetch,std::make_shared<const std::vector<Mip>>(std::move(mips)));
+}
+void TexturePreparation::RememberPublished(uint32_t handle,const xenos::xe_gpu_texture_fetch_t& fetch,
+    std::shared_ptr<const std::vector<Mip>> mips){
+  if (!mips) return;
+  constexpr size_t budget=kPublishedSourceBudget;
   ForgetPublished(handle);size_t size=0;
-  for(const auto& m:job->mips){if(m.source.size()>budget-size)return;size+=m.source.size();}
+  for(const auto& m:*mips){if(m.source.size()>budget-size)return;size+=m.source.size();}
   if(!size)return;
-  while(published_.size()>=32||statistics_.published_source_bytes>budget-size){
-    const auto victim=std::min_element(published_.begin(),published_.end(),[](const auto& a,const auto& b){return a.second.frame<b.second.frame;});
+  // The source-byte budget is unchanged. Do not discard tiny still-useful
+  // snapshots just because a scene references more than 32 texture handles.
+  while(published_.size()>=4096||statistics_.published_source_bytes>budget-size){
+    const auto victim=std::min_element(published_.begin(),published_.end(),
+        [](const auto& a,const auto& b){return a.second.last_use<b.second.last_use;});
     if(victim==published_.end())return;ForgetPublished(victim->first);
   }
-  published_.emplace(handle,Published{job->fetch,std::move(job->mips),size,frame_});statistics_.published_source_bytes+=size;
+  published_.emplace(handle,Published{fetch,std::move(mips),size,++published_use_});
+  statistics_.published_source_bytes+=size;
 }
 void TexturePreparation::Worker() {
   pthread_setname_np("Liberty texture decode");
-  pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+  qos_class_t current_qos=QOS_CLASS_UTILITY;
+  pthread_set_qos_class_self_np(current_qos,0);
   for (;;) {
     std::shared_ptr<Job> job;
     { std::unique_lock lock(mutex_); wake_.wait(lock, [&] { return stopping_ || !queue_.empty(); });
       if (stopping_ && queue_.empty()) return;
-      job = queue_.front(); queue_.pop_front();
+      job=queue_.Pop();job->executing=pthread_self();
     }
+    const auto wanted=job->required.load(std::memory_order_acquire)
+        ? QOS_CLASS_USER_INITIATED : QOS_CLASS_UTILITY;
+    if (wanted!=current_qos) {pthread_set_qos_class_self_np(wanted,0);current_qos=wanted;}
     try { if (!job->cancelled) Decode(*job); }
     catch (const std::exception& error) { job->error = error.what(); }
     { std::lock_guard lock(job->mutex);
-      if (job->cancelled) {
-        std::lock_guard budget_lock(mutex_); pending_bytes_ -= job->reserved; job->reserved = 0;
-      }
       job->complete = true;
     }
     job->wake.notify_all();
@@ -193,7 +253,7 @@ void TexturePreparation::Decode(Job& job) {
   const uint32_t guest_block = guest->bytes_per_block(), host_block = host->bytes_per_block();
   const bool volume = info.dimension == xenos::DataDimension::k3D, expand = Expanded(info);
   const uint32_t layers = volume ? 1 : info.dimension == xenos::DataDimension::kCube ? 6 : info.is_stacked ? info.depth + 1 : 1;
-  for (const auto& mip : job.mips) {
+  for (const auto& mip : *job.mips) {
     for (uint32_t layer = 0; layer < layers; ++layer) {
       if (job.cancelled) return;
       Slice slice; slice.mip = mip.level; slice.layer = layer;
@@ -265,6 +325,6 @@ TexturePreparation::Statistics TexturePreparation::statistics() const {
   auto result = statistics_;
   // Read only by the owner; pending byte accounting is shared with workers.
   auto& self = const_cast<TexturePreparation&>(*this);
-  std::lock_guard lock(self.mutex_); result.pending_bytes = pending_bytes_; return result;
+  std::lock_guard lock(self.mutex_); result.pending_bytes = preparation_budget_->live(); return result;
 }
 }  // namespace rex::graphics::gta4_metal

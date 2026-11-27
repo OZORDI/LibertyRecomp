@@ -1,3 +1,6 @@
+#include "hot_cvars.h"
+#include <rex/cvar.h>
+#include "scene_native_pass.h"
 #include "resource_state.h"
 #include <rex/graphics/pipeline/texture/util.h>
 #include <rex/graphics/pipeline/texture/conversion.h>
@@ -8,6 +11,38 @@
 namespace rex::graphics::gta4_metal {
 namespace {
 bool IsDepth(MTLPixelFormat format) {return format==MTLPixelFormatDepth32Float_Stencil8;}
+// The published scene holds source bytes, decoded-job quota, staging owner and
+// exact destination generation. Execution has no ResourceStore or guest reads.
+class TextureUploadWork final : public SceneFrameWork {
+ public:
+  std::shared_ptr<TexturePreparation> preparation;
+  std::shared_ptr<TexturePreparation::Job> job;
+  id<MTLTexture> image=nil;
+  SceneWorkKind kind() const noexcept override {return SceneWorkKind::kUpload;}
+  size_t owned_bytes() const noexcept override {return sizeof(*this);}
+  bool Prewarm(std::string& error) const override {
+    if (!preparation || !job || !job->mips || !image) {error="Texture publication has no owned source";return false;}
+    preparation->Require(job);return true;
+  }
+  bool Encode(const SceneFrameExecution& context,std::string& error) const override {
+    if (image.device!=context.commands.device || !preparation->Wait(job,error)) return false;
+    NativeBlitPass upload(SceneWorkKind::kUpload);
+    upload.label=@"Liberty scene-prepared texture upload";
+    for (const auto& slice:job->slices) {
+      auto staging=preparation->Staging(image.device,context.commands,slice.bytes.size());
+      if (!staging) {error="Owned texture staging allocation failed";return false;}
+      std::memcpy(staging.data,slice.bytes.data(),slice.bytes.size());
+      upload.Upload(staging.buffer,staging.offset,slice.row_pitch,slice.image_pitch,
+          MTLSizeMake(slice.width,slice.height,slice.depth),image,slice.layer,slice.mip,MTLOriginMake(0,0,0));
+    }
+    if (job->slices.empty()) {error="Owned texture decode produced no subresources";return false;}
+    return upload.Submit(context.commands,error);
+  }
+  bool Accesses(std::vector<FrameTextureAccess>& out) const override {
+    out.push_back({image,false});return true;
+  }
+};
+
 
 }
 
@@ -15,15 +50,22 @@ void ResourceStore::PrefetchTexture(uint32_t handle, const xenos::xe_gpu_texture
   if (!handle || state_->virtuals.Find(handle) || state_->reflections.contains(handle) ||
       (state_->vector_fonts && state_->font_ids.contains(handle))) return;
   if (auto found = state_->textures.find(handle); found != state_->textures.end()) {
+    // Check owned source bytes before launching another decode. Unknown
+    // allocation provenance requires comparison, not a fresh GPU allocation.
+    if (!found->second->gpu_produced && state_->dirty.contains(handle) &&
+        gta4_native::NativeTextureImageFetchEqual(found->second->fetch,fetch) &&
+        state_->preparation->MatchesPublished(handle,fetch,state_->memory)) {
+      state_->dirty.erase(handle);state_->TouchTexture(*found->second);return;
+    }
     if (found->second->gpu_produced || (!state_->dirty.contains(handle) &&
         gta4_native::NativeTextureImageFetchEqual(found->second->fetch, fetch))) return;
   }
-  state_->preparation.Prefetch(handle, fetch, state_->memory);
+  state_->preparation->Prefetch(handle, fetch, state_->memory);
 }
 ResourceStore::PreparationStatistics ResourceStore::preparation_statistics() const {
-  const auto s = state_->preparation.statistics();
+  const auto s = state_->preparation->statistics();
   return {s.queued, s.ready, s.waited, s.inline_decodes, s.staging_allocations,
-      s.staging_reuses, s.pending_bytes, s.staging_bytes};
+      s.staging_reuses, s.pending_bytes, s.staging_bytes,s.staging_slices,s.stale_jobs,s.unchanged_writes,s.published_source_bytes,s.demand_promotions};
 }
 
 bool ResourceStore::InitializeTextureStorage(const std::shared_ptr<TextureResource>& resource,
@@ -61,10 +103,9 @@ bool ResourceStore::InitializeTextureStorage(const std::shared_ptr<TextureResour
         attachment.loadAction = MTLLoadActionClear; attachment.storeAction = MTLStoreActionStore;
         attachment.clearColor = MTLClearColorMake(0, 0, 0, 0);
       }
-      auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
-      if (!encoder) { error = "Texture storage initialization failed"; return false; }
-      encoder.label = @"Liberty initialize unwritten texture storage";
-      [encoder endEncoding];
+      NativeRenderPass work(pass,SceneWorkKind::kResolve);
+      work.label = @"Liberty initialize unwritten texture storage";
+      if (!work.Submit(commands,error)) return false;
       resource->initialized_subresources.push_back(key);
     }
   }
@@ -85,8 +126,8 @@ std::shared_ptr<TextureResource> ResourceStore::Texture(uint32_t handle,
       auto resource=existing->second;
       if(!resource->gpu_produced&&resource->font_id==requested_font&&state_->dirty.contains(handle)&&
           !state_->virtuals.Find(handle)&&!state_->reflections.contains(handle)&&
-          gta4_native::NativeTextureImageFetchEqual(resource->fetch,fetch)&&state_->preparation.MatchesPublished(handle,fetch,state_->memory)){
-        state_->dirty.erase(handle);state_->preparation.Invalidate(handle);state_->TouchTexture(*resource);return resource;
+          gta4_native::NativeTextureImageFetchEqual(resource->fetch,fetch)&&state_->preparation->MatchesPublished(handle,fetch,state_->memory)){
+        state_->dirty.erase(handle);state_->preparation->Invalidate(handle);state_->TouchTexture(*resource);return resource;
       }
       TextureInfo requested{};
       const bool gpu_shape=resource->gpu_produced && TextureInfo::Prepare(fetch,&requested) &&
@@ -114,7 +155,7 @@ std::shared_ptr<TextureResource> ResourceStore::Texture(uint32_t handle,
     if (requested_font && !host_owned) {
       auto font_texture = state_->FontTexture(handle, requested_font, fetch, commands, end_render, error);
       if (font_texture) {
-        state_->InstallTexture(handle, font_texture); state_->dirty.erase(handle);
+        state_->dirty.erase(handle);
         return font_texture;
       }
       if (!error.empty()) return {};
@@ -129,28 +170,28 @@ std::shared_ptr<TextureResource> ResourceStore::Texture(uint32_t handle,
     if(host_owned) {
       if (!InitializeTextureStorage(resource, commands, end_render, error)) return {};
     } else {
-      auto prepared = state_->preparation.Take(handle, fetch,state_->memory);
-      if (prepared) {
-        if (!state_->preparation.Wait(prepared, error)) return {};
-        end_render();
-        auto blit = [commands blitCommandEncoder];
-        if (!blit) { error = "Prepared texture upload encoder creation failed"; return {}; }
-        blit.label = @"Liberty prepared texture upload";
-        bool success = true;
-        for (const auto& slice : prepared->slices) {
-          auto staging = state_->preparation.Staging(state_->context->device, commands, slice.bytes.size());
-          if (!staging) { error = "Prepared texture upload allocation failed"; success = false; break; }
-          std::memcpy(staging.data,slice.bytes.data(),slice.bytes.size());
-          [blit copyFromBuffer:staging.buffer sourceOffset:staging.offset sourceBytesPerRow:slice.row_pitch
-              sourceBytesPerImage:slice.image_pitch sourceSize:MTLSizeMake(slice.width, slice.height, slice.depth)
-              toTexture:resource->image destinationSlice:slice.layer destinationLevel:slice.mip
-              destinationOrigin:MTLOriginMake(0, 0, 0)];
+      auto prepared=state_->preparation->TakeForPublication(handle,fetch,state_->memory);
+      if (!prepared && CurrentSceneFrameRecording(commands)) {
+        // Required source capture stays at its proven lifetime boundary; decode,
+        // staging allocation and upload move to the independent scene consumer.
+        prepared=state_->preparation->CaptureRequired(handle,fetch,state_->memory,g_hot_cvars.prepare_textures.load(std::memory_order_relaxed),error);
+        if (!prepared) {
+          end_render();
+          auto* recording=CurrentSceneFrameRecording(commands);
+          if (!recording || !recording->Consume(ScenePublicationPoint::kPressure,0,error)) return {};
+          prepared=state_->preparation->CaptureRequired(handle,fetch,state_->memory,g_hot_cvars.prepare_textures.load(std::memory_order_relaxed),error);
         }
-        [blit endEncoding];
-        if (!success) return {};
-        resource->initialized = true;
-        state_->InstallTexture(handle, resource); state_->dirty.erase(handle);
-        state_->preparation.RememberPublished(handle,prepared);return resource;
+        if (!prepared) return {};
+      }
+      if (prepared) {
+        end_render();
+        auto work=std::make_shared<TextureUploadWork>();
+        work->preparation=state_->preparation;work->job=prepared;work->image=resource->image;
+        if (!SubmitSceneFrameWork(commands,std::move(work),error)) return {};
+        resource->initialized=true;
+        state_->InstallTexture(handle,resource);state_->dirty.erase(handle);
+        state_->preparation->RememberPublished(handle,prepared);
+        return resource;
       }
       // The Vulkan reference also rejects CPU-owned packed depth payloads.
       // Do not reinterpret their packed bytes as native float depth.
@@ -166,8 +207,7 @@ std::shared_ptr<TextureResource> ResourceStore::Texture(uint32_t handle,
           info.height+1,info.depth+1,info.is_tiled,info.format,info.has_packed_mips,
           info.memory.base_address!=0,info.mip_max_level);
       end_render();
-      auto blit=[commands blitCommandEncoder];
-      if(!blit) {error="Texture upload encoder creation failed"; return {};}
+      NativeBlitPass work(SceneWorkKind::kUpload);
       bool succeeded=true;
       for(uint32_t mip=info.mip_min_level;mip<=info.mip_max_level && succeeded;++mip) {
         uint32_t width=0,height=0,packed_x=0,packed_y=0;
@@ -190,7 +230,7 @@ std::shared_ptr<TextureResource> ResourceStore::Texture(uint32_t handle,
         const size_t total=slice_bytes*depth_count;
         if(!total || total>64u*1024u*1024u) {error="Texture upload exceeds its payload bound"; succeeded=false; break;}
         for(uint32_t layer=0;layer<(is_3d?1:layers) && succeeded;++layer) {
-          auto staging=state_->preparation.Staging(state_->context->device, commands, total);
+          auto staging=state_->preparation->Staging(state_->context->device, commands, total);
           if(!staging) {error="Texture upload allocation failed"; succeeded=false; break;}
           std::memset(staging.data,0,total);
           auto* destination=static_cast<uint8_t*>(staging.data);
@@ -216,12 +256,11 @@ std::shared_ptr<TextureResource> ResourceStore::Texture(uint32_t handle,
                 default: texture_conversion::CopySwapBlock(info.endianness,output,input,host_block); break;
               }
             }
-          if(succeeded) [blit copyFromBuffer:staging.buffer sourceOffset:staging.offset sourceBytesPerRow:row_pitch
-              sourceBytesPerImage:slice_bytes sourceSize:MTLSizeMake(width,height,depth_count)
-              toTexture:resource->image destinationSlice:layer destinationLevel:mip destinationOrigin:MTLOriginMake(0,0,0)];
+          if(succeeded) work.Upload(staging.buffer,staging.offset,row_pitch,slice_bytes,MTLSizeMake(width,height,depth_count),resource->image,layer,mip,MTLOriginMake(0,0,0));
         }
       }
-      [blit endEncoding];
+
+      if (!succeeded) return {};if (!work.Submit(commands,error)) return {};
       if(!succeeded) return {};
     }
     resource->initialized=true;

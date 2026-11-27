@@ -42,6 +42,7 @@ struct Fixture {
         [NSURL fileURLWithPath:[NSString stringWithUTF8String:library]] error:&native_error];
     Check(context->pass_library != nil, MetalError(native_error, "Utility library unavailable"));
     Check(post.Initialize(context, error), error);
+    Check(post.allocated_bytes()==0,"Unused SMAA images were allocated at renderer startup");
     Check(transfer.Initialize(context, error), error);
   }
   id<MTLTexture> Source(NSUInteger width, const std::vector<Pixel>& pixels) {

@@ -1,4 +1,5 @@
 #include "renderer_state.h"
+#include "hot_cvars.h"
 #include "../gta4_native/modern_shader_options.h"
 #include "metal_native_library.h"
 #include <rex/graphics/gta4_native/lighting_semantics.h>
@@ -13,11 +14,10 @@
 
 REXCVAR_DEFINE_UINT32(gta4_metal_profile_delay_seconds, 0, "GPU/Diagnostics", "Delay before bounded Metal scope records");
 REXCVAR_DEFINE_UINT32(gta4_metal_profile_duration_seconds, 0, "GPU/Diagnostics", "Opt-in Metal scope record interval, at most thirty seconds");
+REXCVAR_DEFINE_BOOL(gta4_metal_profile_stages,false,"GPU/Diagnostics","Sample native pass GPU timestamps on sparse frames in the profiling window");
+REXCVAR_DEFINE_BOOL(gta4_metal_profile_cadence,false,"GPU/Diagnostics","Bounded real-frame and GPU-completion timing without per-draw profiling");
 REXCVAR_DEFINE_BOOL(gta4_metal_exchange_resolve_clear,true,"GPU","Transfer a full resolve image when its original source is fully cleared");
 REXCVAR_DEFINE_BOOL(gta4_metal_cache_material_bindings,true,"GPU","Reuse prepared immutable asset texture/sampler bindings");
-REXCVAR_DEFINE_BOOL(gta4_metal_cache_constant_sources, true, "GPU", "Keep bounded immutable CPU constant versions");
-REXCVAR_DEFINE_BOOL(gta4_metal_track_guest_constants, true, "GPU", "Reuse float banks while the guest reports no changes");
-REXCVAR_DEFINE_BOOL(gta4_metal_audit_guest_constants, false, "GPU/Diagnostics", "Compare every skipped constant bank against live guest memory");
 REXCVAR_DEFINE_BOOL(gta4_metal_cache_pipeline_lookup, true, "GPU", "Reuse recent exact pipeline keys before the full cache lookup");
 REXCVAR_DEFINE_BOOL(gta4_metal_cache_encoder_state, true, "GPU", "Reuse unchanged state in one Metal encoder");
 REXCVAR_DEFINE_BOOL(gta4_metal_foreground_qos, true, "GPU", "Bound recording work to foreground QoS");
@@ -32,15 +32,24 @@ extern "C" __attribute__((visibility("default"))) int rex_gta4_metal_capture_sta
   g_metal_capture_requested.store(true, std::memory_order_release); return 1;
 }
 namespace rex::graphics::gta4_metal {
+void RefreshHotCvars() {
+  auto& h = g_hot_cvars;
+  h.prepare_textures.store(rex::cvar::Query<bool>("gta4_metal_prepare_textures"), std::memory_order_relaxed);
+  h.fold_full_clears.store(rex::cvar::Query<bool>("gta4_metal_fold_full_clears"), std::memory_order_relaxed);
+  h.defer_unrelated_clears.store(rex::cvar::Query<bool>("gta4_metal_defer_unrelated_clears"), std::memory_order_relaxed);
+  h.exchange_resolve_clear.store(rex::cvar::Query<bool>("gta4_metal_exchange_resolve_clear"), std::memory_order_relaxed);
+}
 namespace {
 template<class T> T Command(std::span<const std::byte> bytes) {
   T value{}; std::memcpy(&value,bytes.data(),sizeof(value)); return value;
 }
 }
 Renderer::State::State(std::shared_ptr<ui::metal::MetalContext> c,memory::Memory* m,ui::Presenter* p)
-    :context(std::move(c)),memory(m),presenter(p),resources(context,memory),stock(context),
-     overrides(context,"override_shader_archive"),temporal_stock(context,"stock_temporal_shader_archive"),
-     temporal_overrides(context,"override_temporal_shader_archive"),frames(64u*1024u*1024u,
+    :context(std::move(c)),memory(m),presenter(p),resources(context,memory),
+     stock(std::make_shared<ShaderCache>(context)),
+     overrides(std::make_shared<ShaderCache>(context,"override_shader_archive")),
+     temporal_stock(std::make_shared<ShaderCache>(context,"stock_temporal_shader_archive")),
+     temporal_overrides(std::make_shared<ShaderCache>(context,"override_temporal_shader_archive")),frames(64u*1024u*1024u,
        rex::cvar::Query<uint32_t>("gta4_native_frames_in_flight")) {}
 Renderer::Renderer(std::shared_ptr<ui::metal::MetalContext> context,memory::Memory* memory,ui::Presenter* presenter)
     :state_(std::make_unique<State>(std::move(context),memory,presenter)) {}
@@ -54,9 +63,9 @@ bool Renderer::Initialize(std::string& error,const std::filesystem::path& direct
       error="Native Metal title rendering requires Tier 2 argument buffers"; return false;
     }
     if(directory.empty()) {
-      if(!s.stock.Initialize(error) || !s.overrides.Initialize(error)) return false;
-    } else if(!s.stock.InitializeFile((directory/"title_shader_archive.bin").string(),error) ||
-              !s.overrides.InitializeFile((directory/"override_shader_archive.bin").string(),error)) return false;
+      if(!s.stock->Initialize(error) || !s.overrides->Initialize(error)) return false;
+    } else if(!s.stock->InitializeFile((directory/"title_shader_archive.bin").string(),error) ||
+              !s.overrides->InitializeFile((directory/"override_shader_archive.bin").string(),error)) return false;
     if(!s.context->pass_library) {
       NSURL* url=directory.empty() ? [[NSBundle mainBundle] URLForResource:@"passes" withExtension:@"metallib" subdirectory:@"metal"] :
           [NSURL fileURLWithPath:[NSString stringWithUTF8String:(directory/"passes.metallib").c_str()]];
@@ -100,24 +109,48 @@ bool Renderer::Initialize(std::string& error,const std::filesystem::path& direct
     if(s.temporal_upscale)s.anti_aliasing=gta4_native::AntiAliasingMode::kMetalFxTaa;
     if(s.temporal_enabled){
       if(directory.empty()){
-        if(!s.temporal_stock.Initialize(error)||!s.temporal_overrides.Initialize(error))return false;
-      }else if(!s.temporal_stock.InitializeFile((directory/"stock_temporal_shader_archive.bin").string(),error)||
-               !s.temporal_overrides.InitializeFile((directory/"override_temporal_shader_archive.bin").string(),error))return false;
+        if(!s.temporal_stock->Initialize(error)||!s.temporal_overrides->Initialize(error))return false;
+      }else if(!s.temporal_stock->InitializeFile((directory/"stock_temporal_shader_archive.bin").string(),error)||
+               !s.temporal_overrides->InitializeFile((directory/"override_temporal_shader_archive.bin").string(),error))return false;
       if(!s.temporal_scene.Initialize(s.context,error))return false;
       REXLOG_INFO("gta4-metal-temporal: enabled method={} upscale={} frame-generation={}",gta4_native::AntiAliasingModeName(s.anti_aliasing),s.temporal_upscale,s.temporal_generation);
     }
     if (!s.post_processing.Initialize(s.context, error)) return false;
     s.ready=true;
-    REXLOG_INFO("gta4-metal: title renderer initialized; device={} bindings=direct-resource-ids",s.context->device.name.UTF8String);
+    REXLOG_INFO("gta4-metal: scene renderer initialized; device={} bindings=direct-resource-ids primitive-owner=scene-only",s.context->device.name.UTF8String);
     return true;
   }
 }
 
+void Renderer::State::ProbeModernImage(id<MTLTexture> image,ModernProbeStage stage,
+    uint64_t shader,uint32_t handle,uint64_t generation) {
+  if(!gta4_native::ModernShaderGpuProbeEnabled() || !modern_diagnostics.ProbeFrame())return;
+  auto& count=modern_probe_counts[size_t(stage)];
+  // Independent stage budgets keep early fog draws from consuming the final
+  // output samples. No work or encoder breaks occur outside a probe frame.
+  if(count>=2)return;
+  ++count;
+  static constexpr const char* names[]={"fog-before","fog-after","composite-input","composite-after",
+      "temporal-input","temporal-output","postfx-input","postfx-output","title-frontbuffer","temporal-final","mailbox",
+      "dof-half-input","dof-depth-input","dof-mask-input","dof-stipple","dof-bokeh","dof-tent","dof-combine"};
+  static_assert(std::size(names)==size_t(ModernProbeStage::kCount));
+  const auto label=fmt::format("trace-frame={} command={} submission={} phase={} modern={} stage={} ordinal={} "
+      "ps={:016X} target={:08X} generation={}",modern_diagnostics.frame(),diagnostic_command,submitted,
+      uint32_t(Phase()),modern.settings().enabled,names[size_t(stage)],count,shader,handle,generation);
+  EndRender();
+  std::string probe_error;
+  if(!sky_probe.Snapshot(context->device,commands,image,label,probe_error))
+    REXLOG_WARN("gta4-modern-exec: backend=metal event=image-probe-unavailable {} reason={}",label,probe_error);
+}
+
 bool Renderer::State::Begin(std::string& error) {
+  if(!scene_failure.empty()) { error=scene_failure; return false; }
   if(commands) return true;
   if(!modern.active()) {
-    modern.Begin(gta4_native::ReadModernShaderSettings()); resources.BeginFrame();
+    frame_first_content_serial=content_serial;
+    modern.Begin(gta4_native::ReadModernShaderSettings()); resources.BeginFrame(); scene_capture.BeginFrame();
     modern_diagnostics.BeginFrame(gta4_native::ModernShaderTraceEnabled(), modern.settings(), "metal");
+    modern_probe_counts.fill(0);
     const auto requested=gta4_native::ParseAntiAliasingMode(rex::cvar::GetFlagByName("gta4_native_anti_aliasing"));
     if(requested && gta4_native::CanApplyAntiAliasingLive(anti_aliasing,*requested)) anti_aliasing=*requested;
   }
@@ -126,7 +159,12 @@ bool Renderer::State::Begin(std::string& error) {
     qos_announced = true;
     REXLOG_INFO("gta4-metal-qos: requested=user-initiated override={} guest-priority-unchanged=true", qos_active);
   }
+  const auto slot_begin_ns=ui::FramePacerNowNs();
   frame=frames.Begin(error); if(!frame) {frame_qos.End(); return false;}
+  frame_slot_wait_ns=ui::FramePacerNowNs()-slot_begin_ns;
+  if (!scene_renderer.CollectCompleted(error)) {
+    frames.Cancel(*frame); frame=nullptr; frame_qos.End(); return false;
+  }
   if (!profile_origin_ns) profile_origin_ns = ui::FramePacerNowNs();
   if (!capture_attempted) {
     const auto path = rex::cvar::GetFlagByName("gta4_metal_capture_path");
@@ -151,35 +189,69 @@ bool Renderer::State::Begin(std::string& error) {
   commands=[context->queue commandBuffer];
   if(!commands) {frames.Cancel(*frame); frame=nullptr; frame_qos.End(); error="Metal command buffer allocation failed"; return false;}
   commands.label=[NSString stringWithFormat:@"Liberty title batch %llu",submitted];
+  try {
+    SceneFrameExecution execution{commands,&frame->uploads,&scene_renderer.UploadCache(commands)};
+    frame_scene=std::make_shared<SceneFrameRecording>(execution,frame_scene_budget);
+  } catch (...) {
+    commands=nil;frames.Cancel(*frame);frame=nullptr;frame_qos.End();
+    error="Owned frame recording allocation failed";return false;
+  }
   if (!profile_origin_ns) profile_origin_ns=ui::FramePacerNowNs();
   const uint64_t profile_elapsed=ui::FramePacerNowNs()-profile_origin_ns;
   const uint64_t profile_delay=uint64_t(rex::cvar::Query<uint32_t>("gta4_metal_profile_delay_seconds"))*1'000'000'000ull;
   const uint64_t profile_duration=uint64_t(std::min(30u,rex::cvar::Query<uint32_t>("gta4_metal_profile_duration_seconds")))*1'000'000'000ull;
   profile_enabled=profile_elapsed>=profile_delay && profile_elapsed-profile_delay<profile_duration &&
       rex::diagnostics::IsEnabled(rex::diagnostics::Category::kNativeProfiler);
+  cadence_active=profile_elapsed>=profile_delay && profile_elapsed-profile_delay<profile_duration &&
+      rex::cvar::Query<bool>("gta4_metal_profile_cadence");
+  record_begin_ns=cadence_active?ui::FramePacerNowNs():0;
+  if (cadence_active && submitted%60==0 && rex::cvar::Query<bool>("gta4_metal_profile_stages")) {
+    const uint64_t batch=submitted+1;
+    std::string timing_error;
+    auto timing=SceneGpuTiming::Create(commands,[batch](const SceneGpuTiming::Result& result) {
+      REXLOG_INFO("gta4-stage-clock: batch={} complete={} cpu-begin={} cpu-end={} gpu-begin={} gpu-end={} omitted={}",
+          batch,result.completed,result.cpu_begin,result.cpu_end,result.gpu_begin,result.gpu_end,result.omitted);
+      for (const auto& sample:result.samples) REXLOG_INFO("gta4-stage-time: batch={} stage={} begin={} end={} label={}",
+          batch,sample.stage,sample.begin,sample.end,sample.label);
+    },timing_error);
+    if (timing) frame_scene->SetTiming(std::move(timing));
+    else REXLOG_WARN("gta4-stage-unavailable: {}",timing_error);
+  }
   resolve_profile.Begin();
-  constants.Clear();
-  cache_constant_sources = rex::cvar::Query<bool>("gta4_metal_cache_constant_sources");
+
   cache_material_bindings=rex::cvar::Query<bool>("gta4_metal_cache_material_bindings");
-  track_guest_constants = rex::cvar::Query<bool>("gta4_metal_track_guest_constants");
-  audit_guest_constants = rex::cvar::Query<bool>("gta4_metal_audit_guest_constants");
-  guest_constants.Reset();
   cache_encoder_state = rex::cvar::Query<bool>("gta4_metal_cache_encoder_state");
   cache_pipeline_lookup = rex::cvar::Query<bool>("gta4_metal_cache_pipeline_lookup");
+  RefreshHotCvars();
   if (!cache_pipeline_lookup) pipeline_lookup.Reset();
-  for (auto& bank : constant_banks) { bank.size = 0; bank.upload = {};bank.source_view=nullptr; }
   return true;
 }
 void Renderer::State::EndRender() {
-  if(render) { FinishScopeProfile(); [render endEncoding]; render=nil; bindings.Reset(cache_encoder_state); }
   active_targets={};
+  if(scene_renderer.pending() && scene_failure.empty()) {
+    if(!scene_renderer.Boundary(gta4_native::scene::Boundary::kAttachmentChange,scene_failure) && scene_failure.empty())
+      scene_failure="Scene pass boundary failed";
+  }
+}
+bool Renderer::State::ConsumeScene(ScenePublicationPoint point,uint64_t title_frame,std::string& error) {
+  EndRender();
+  if (!scene_failure.empty()) {error=scene_failure;return false;}
+  if (!frame_scene) return true;
+  if (!frame_scene->Consume(point,title_frame,error)) {scene_failure=error;return false;}
+  return true;
 }
 bool Renderer::State::Flush(bool wait,std::string& error) {
+  EndRender();
+  if(!scene_failure.empty()) { error=scene_failure; frame_qos.End(); return false; }
   if (!MaterializePendingClears(error)) { frame_qos.End(); return false; }
   EndRender();
+  if(!scene_failure.empty()) { error=scene_failure; frame_qos.End(); return false; }
+  if (!ConsumeScene(wait?ScenePublicationPoint::kReadback:ScenePublicationPoint::kPresent,0,error)) {
+    frame_qos.End();return false;
+  }
   FinishResolveProfile();
   if(!commands) frame_qos.End();
-  if(!commands) return !wait || frames.WaitIdle(error);
+  if(!commands) return (!wait || frames.WaitIdle(error)) && scene_renderer.CollectCompleted(error);
   auto committed=commands;
   if(modern_diagnostics.enabled()) {
     const auto diagnostic_frame=modern_diagnostics.frame(), command=diagnostic_command, submission=submitted;
@@ -190,81 +262,59 @@ bool Renderer::State::Flush(bool wait,std::string& error) {
             uint32_t(completed.status),ui::metal::MetalError(completed.error,"GPU submission failed"));
     }];
   }
+  if (cadence_active) {
+    const auto batch=submitted+1,begin=record_begin_ns,commit=ui::FramePacerNowNs(),slot_wait=frame_slot_wait_ns;
+    const auto native=frame_scene?frame_scene->statistics():SceneFrameRecording::Statistics{};
+    REXLOG_INFO("gta4-cadence-batch: batch={} begin-ns={} commit-ns={} slot-wait-ns={} scene-consume-ns={} operations={} pressure-cutoffs={}",
+        batch,begin,commit,slot_wait,native.prewarm_and_encode_ns,native.operations,native.pressure_cutoffs);
+    [committed addCompletedHandler:^(id<MTLCommandBuffer> done) {
+      REXLOG_INFO("gta4-cadence-gpu: batch={} status={} gpu-start-s={} gpu-end-s={} completed-host-ns={}",
+          batch,uint32_t(done.status),done.GPUStartTime,done.GPUEndTime,ui::FramePacerNowNs());
+    }];
+  }
+  if (frame_scene) {
+    const auto totals=frame_scene->statistics();
+    frame_scene_totals.publications+=totals.publications;
+    frame_scene_totals.pressure_cutoffs+=totals.pressure_cutoffs;
+    frame_scene_totals.operations+=totals.operations;
+    frame_scene_totals.prewarm_and_encode_ns+=totals.prewarm_and_encode_ns;
+    frame_scene_totals.peak_owned_bytes=std::max(frame_scene_totals.peak_owned_bytes,totals.peak_owned_bytes);
+  }
   if(!frames.Commit(*frame,committed)) {frame_qos.End(); error="Metal frame submission failed"; return false;}
   if (capture_active) {
     [[MTLCaptureManager sharedCaptureManager] stopCapture]; capture_active = false;
     REXLOG_INFO("gta4-metal-capture: saved title submission {}", submitted);
   }
   frame_qos.End();
-  commands=nil; frame=nullptr; constants.Clear(); ++submitted;
+  frame_scene.reset();commands=nil; frame=nullptr; ++submitted;
   if(wait) {
     [committed waitUntilCompleted];
     if(committed.status!=MTLCommandBufferStatusCompleted) {error=ui::metal::MetalError(committed.error,"Metal GPU submission failed"); return false;}
+    // Capture precedes Queue, so release completed graph leases before retry.
+    if (!scene_renderer.CollectCompleted(error)) return false;
   }
   return true;
 }
-ui::metal::UploadSlice Renderer::State::Upload(std::span<const uint8_t> bytes, bool swap, std::string& error) {
-  if (bytes.empty() || !Begin(error)) return {};
-  if (swap && bytes.size() % sizeof(uint32_t)) {
-    error = "Constant bank is not word-aligned"; return {};
-  }
-  ConstantBank* bank = swap && bytes.size() == 0x1000 ? &constant_banks[0] :
-                       swap && bytes.size() == 0xE00 ? &constant_banks[1] :
-                       cache_constant_sources && !swap && bytes.size() == sizeof(gta4_native::core::SharedConstants) && bytes.size() <= 4096 ? &constant_banks[2] :
-                       cache_constant_sources && !swap && bytes.size() == 5u*gta4_native::kTextureStageCount*sizeof(uint64_t) && bytes.size() <= 4096 ? &constant_banks[3] : nullptr;
-  const size_t guest_bank = bytes.size() == 0x1000 ? 0 : 1;
-  const bool tracked = swap && bank && track_guest_constants && !guest_constant_tracking_failed;
-  if (tracked && bank->upload && bank->size == bytes.size() && guest_constants.Clean(guest_bank)) {
-    bool matches = true;
-    if (audit_guest_constants) {
-      ++guest_constant_audits;
-      matches = !std::memcmp(bank->source_view, bytes.data(), bytes.size());
-    }
-    if (matches) { ++guest_constant_skips; return bank->upload; }
-    // A producer that bypasses the dirty contract must remain correct. The
-    // diagnostic audit refreshes this draw and disables tracking for the run.
-    guest_constant_tracking_failed = true;
-    ++guest_constant_mismatches;
-    REXLOG_ERROR("gta4-metal-constant-audit: unreported change bank={} draw={}; using exact snapshots", guest_bank, draws);
-  }
-  if (bank && bank->upload && bank->size == bytes.size() &&
-      !std::memcmp(bank->source_view, bytes.data(), bytes.size())) {++constant_last_hits; if (tracked) guest_constants.Copied(guest_bank); return bank->upload;}
-  const auto remember = [&](ui::metal::UploadSlice upload,const uint8_t* source) {
-    if (bank && upload) {
-      if(!source){std::memcpy(bank->source.data(),bytes.data(),bytes.size());source=bank->source.data();}
-      bank->source_view=source;
-      bank->size = bytes.size(); bank->upload = upload;
-      if (tracked) guest_constants.Copied(guest_bank);
-    }
-    return upload;
-  };
-  const uint64_t hash = XXH3_64bits_withSeed(bytes.data(), bytes.size(), swap ? 1 : 0);
-  if (const auto* cached = constants.Find(hash, bytes, swap)) {
-    ++constant_hash_hits; return remember(*cached,constants.source_of_last_hit());
-  }
-  auto upload = frame->uploads.Allocate(context->device, bytes.size(), 16);
-  if (!upload) { error = "Metal frame upload budget exceeded"; return {}; }
-  if (swap) gta4_native::core::CopyGuestWordsToHost(static_cast<uint8_t*>(upload.data), bytes.data(), bytes.size());
-  else std::memcpy(upload.data, bytes.data(), bytes.size());
-  constant_upload_bytes += bytes.size();
-  const auto* immutable_source=constants.Insert(hash,bytes,swap,upload,cache_constant_sources);
-  return remember(upload,immutable_source);
-}
-
 bool Renderer::Submit(std::span<const std::byte> bytes,std::string& error,
-    const gta4_native::FireTraceContext* trace) {
+    const gta4_native::FireTraceContext* trace, const gta4_native::GpuPassOrigin* origin,
+    const gta4_native::scene::Context* scene) {
+  const ScopedSceneFrameRecording recording(state_->frame_scene);
   ++state_->diagnostic_command;
   state_->diagnostic_point = "submit";
   state_->diagnostic_texture_stage = UINT32_MAX;
   state_->diagnostic_texture_handle = 0;
   state_->fire_context = trace ? *trace : gta4_native::FireTraceContext{};
-  const bool ok = SubmitImpl(bytes, error);
+  state_->execution_origin = origin ? *origin : gta4_native::GpuPassOrigin{};
+  if (scene) state_->scene_context = *scene;
+  bool ok = SubmitImpl(bytes, error);
+  if(!state_->scene_failure.empty()) { error=state_->scene_failure; ok=false; }
   if (!ok) state_->TraceCommandFailure(bytes,error);
-  if (state_->sky_visibility) { state_->EndRender(); state_->sky_visibility=nil; }
   if (!ok && state_->fire_active) gta4_native::FireTraceLog("metal-command-error",
       fmt::format("capture={} draw={} event={} reason={}", state_->fire_capture,
           state_->fire_draw, state_->fire_context.event, error));
   state_->fire_context = {};
+  state_->execution_origin = {};
+  if (scene) state_->scene_context = {};
   if (!ok) state_->frame_qos.End();
   return ok;
 }
@@ -296,6 +346,15 @@ void Renderer::State::TraceCommandFailure(std::span<const std::byte> bytes, std:
         c.destination_texture,c.destination_level,c.destination_slice_or_face);
   }
 }
+bool Renderer::State::ResolveWithTemporal(const gta4_native::ResolveCommand& resolve, std::string& error) {
+  if (temporal_scene.active && temporal_scene.depth_source &&
+      resolve.source.handle == temporal_scene.depth_source->descriptor.handle) {
+    EndRender();
+    if (!temporal_scene.CaptureDepth(commands, error)) return false;
+  }
+  return Resolve(resolve, error);
+}
+
 bool Renderer::SubmitImpl(std::span<const std::byte> bytes,std::string& error) {
   @autoreleasepool {
     using namespace gta4_native;
@@ -305,25 +364,41 @@ bool Renderer::SubmitImpl(std::span<const std::byte> bytes,std::string& error) {
     if(!TitleCommandSize(header.type) || header.size!=bytes.size() || header.size!=TitleCommandSize(header.type)) {
       error="Invalid title command size/type"; return false;
     }
+    if(!s.scene_failure.empty()) { error=s.scene_failure; return false; }
+    {
+      auto boundary=scene::Boundary::kSubmission;
+      bool ordered=true;
+      switch(header.type) {
+        // These change producer state only. Already published records own their
+        // effective programs, bindings, views and constant versions.
+        case CommandType::kDrawPrimitive: case CommandType::kDrawPrimitiveUp:
+        case CommandType::kDrawIndexedPrimitive:
+        case CommandType::kRegisterShader: case CommandType::kRegisterVertexDeclaration:
+        case CommandType::kSetPixelShader: case CommandType::kSetVertexShader:
+        case CommandType::kSetVertexDeclaration: case CommandType::kSetIndexBuffer:
+        case CommandType::kSetVertexStream: case CommandType::kSetRenderTarget:
+        case CommandType::kSetDepthStencil: case CommandType::kSetTexture:
+        case CommandType::kSetRenderState: case CommandType::kUpdateEnvironmentalData:
+        case CommandType::kRenderPhaseMarker: ordered=false; break;
+        case CommandType::kTemporalUpdate:
+          ordered=Command<TemporalCommand>(bytes).event!=TemporalEvent::kInstance;
+          boundary=scene::Boundary::kTemporalConsumer; break;
+        case CommandType::kClear: boundary=scene::Boundary::kClear; break;
+        // Resolve owns the dependency cut: a cached no-op need not consume
+        // unrelated geometry; actual image writes and alias changes still do.
+        case CommandType::kResolve: ordered=false; break;
+        case CommandType::kReleaseResource:
+        case CommandType::kResourceUnlock:
+        case CommandType::kRegisterVirtualResource:
+        case CommandType::kRegisterReflectionTarget: boundary=scene::Boundary::kAlias; break;
+        case CommandType::kPresent: boundary=scene::Boundary::kPresent; break;
+        default: break;
+      }
+      if (ordered && !s.scene_renderer.Boundary(boundary,error)) return false;
+    }
     if ((header.type == CommandType::kResourceUnlock || header.type == CommandType::kReleaseResource ||
          header.type == CommandType::kRegisterVirtualResource || header.type == CommandType::kRegisterReflectionTarget) &&
         !s.MaterializePendingClears(error)) return false;
-    const auto observe_draw = [&]<class Draw>() {
-      const auto c = Command<Draw>(bytes);
-      s.guest_constants.Observe(c.device, c.dirty_state.words[0], c.dirty_state.words[1],
-          RequiresFullLightingConstants(c.lighting));
-    };
-    switch (header.type) {
-      case CommandType::kDrawPrimitive: observe_draw.template operator()<DrawPrimitiveCommand>(); break;
-      case CommandType::kDrawPrimitiveUp: observe_draw.template operator()<DrawPrimitiveUpCommand>(); break;
-      case CommandType::kDrawIndexedPrimitive: observe_draw.template operator()<DrawIndexedPrimitiveCommand>(); break;
-      case CommandType::kClear: {
-        const auto c = Command<ClearCommand>(bytes);
-        s.guest_constants.Observe(c.device, c.dirty_state.words[0], c.dirty_state.words[1], false);
-        break;
-      }
-      default: break;
-    }
     switch(header.type) {
       case CommandType::kTemporalUpdate: {
         if(!s.temporal_enabled)return true;
@@ -369,13 +444,14 @@ bool Renderer::SubmitImpl(std::span<const std::byte> bytes,std::string& error) {
       }
       case CommandType::kDeviceCreated: {
         const auto c=Command<DeviceCommand>(bytes); s.device=c.device;
-        s.guest_constants.Reset();
         if(c.mode!=2) {s.vertex_shader=0; s.pixel_shader=0; s.declaration=0; s.index_buffer=0; s.streams={};}
         return true;
       }
       case CommandType::kDeviceDestroyed:
+        s.scene_capture.Clear();
+        s.scene_renderer.DeviceLost();
+        s.scene_resource_tracking.Clear(); s.scene_auxiliary_versions={};
         s.pipeline_lookup.Reset();
-        s.guest_constants.Reset();
         if(!s.Flush(true,error)) return false;
         s.temporal_scene.Reset();
         s.resources.Clear(); s.shaders.clear(); s.declarations.clear(); s.modern.Reset(); s.phases.Reset();
@@ -387,7 +463,7 @@ bool Renderer::SubmitImpl(std::span<const std::byte> bytes,std::string& error) {
         const auto existing = s.shaders.find(c.shader);
         if (existing != s.shaders.end() && existing->second.hash == c.hash && existing->second.stage == c.stage)
           return true;
-        auto metadata=s.stock.Lookup(c.hash,c.stage,error);
+        auto metadata=s.stock->Lookup(c.hash,c.stage,error);
         if(!metadata) return false;
         s.shaders.insert_or_assign(c.shader,std::move(*metadata)); return true;
       }
@@ -441,7 +517,7 @@ bool Renderer::SubmitImpl(std::span<const std::byte> bytes,std::string& error) {
         const auto c=Command<SetTextureCommand>(bytes);
         if(c.stage>=kTextureStageCount || c.vector_font_id>3) {error="Texture stage/font identity out of range"; return false;}
         s.resources.RegisterFont(c.texture, c.vector_font_id);
-        if (c.texture && rex::cvar::Query<bool>("gta4_metal_prepare_textures")) {
+        if (c.texture && g_hot_cvars.prepare_textures.load(std::memory_order_relaxed)) {
           const auto guest = s.memory.Read(c.device, kGuestDeviceSize);
           if (!guest.empty() && GuestWord(guest, 0x30F8 + c.stage * sizeof(uint32_t)) == c.texture) {
             xenos::xe_gpu_texture_fetch_t fetch{};
@@ -464,6 +540,7 @@ bool Renderer::SubmitImpl(std::span<const std::byte> bytes,std::string& error) {
       }
       case CommandType::kReleaseResource: {
         const auto c=Command<ReleaseResourceCommand>(bytes);
+        s.scene_resource_tracking.Forget(c.resource);
         s.resources.Release(c.resource); s.shaders.erase(c.resource); s.declarations.erase(c.resource); return true;
       }
       case CommandType::kRegisterVirtualResource:
@@ -495,20 +572,12 @@ bool Renderer::SubmitImpl(std::span<const std::byte> bytes,std::string& error) {
         // target changes, clears, resolves, uploads and readbacks end encoders
         // at their own boundaries. Keep compatible draws in the existing pass.
         // An unmatched end recovers to Unknown, as in the Vulkan renderer.
-        if (s.render && rex::diagnostics::IsEnabled(rex::diagnostics::Category::kNativeTrace))
-          [s.render insertDebugSignpost:[NSString stringWithFormat:@"Title phase %u event %u", uint32_t(c.phase), uint32_t(c.event)]];
         return true;
       }
       case CommandType::kDrawPrimitive:case CommandType::kDrawPrimitiveUp:case CommandType::kDrawIndexedPrimitive:
-        return s.Draw(header,bytes,error);
+        return s.CaptureLegacyDraw(header,bytes,error);
       case CommandType::kClear:return s.Clear(Command<ClearCommand>(bytes),error);
-      case CommandType::kResolve: {
-        const auto c=Command<ResolveCommand>(bytes);
-        if(s.temporal_scene.active&&s.temporal_scene.depth_source&&c.source.handle==s.temporal_scene.depth_source->descriptor.handle){
-          s.EndRender();if(!s.temporal_scene.CaptureDepth(s.commands,error))return false;
-        }
-        return s.Resolve(c,error);
-      }
+      case CommandType::kResolve:return s.ResolveWithTemporal(Command<ResolveCommand>(bytes),error);
       case CommandType::kDepthSurfaceHandoff:return s.Handoff(Command<DepthSurfaceHandoffCommand>(bytes),error);
       case CommandType::kPresent:return s.Present(Command<PresentCommand>(bytes),error);
       default:error="Command requires the synchronous title interface"; return false;
@@ -517,6 +586,7 @@ bool Renderer::SubmitImpl(std::span<const std::byte> bytes,std::string& error) {
 }
 
 bool Renderer::Execute(std::span<const std::byte> bytes,std::span<std::byte> output,std::string& error) {
+  const ScopedSceneFrameRecording recording(state_->frame_scene);
   using namespace gta4_native;
   error.clear();
   if(!state_->ready || bytes.size()<sizeof(CommandHeader)) {error="Renderer unavailable or short command"; return false;}
@@ -534,33 +604,68 @@ bool Renderer::Execute(std::span<const std::byte> bytes,std::span<std::byte> out
   }
   if(header.type==CommandType::kTextureLock && output.size()==sizeof(TextureLockResult)) {
     TextureLockResult result{};
+    if (!state_->scene_renderer.Boundary(scene::Boundary::kReadback,error)) return false;
     if(!state_->Readback(Command<TextureLockCommand>(bytes),result,error)) return false;
     std::memcpy(output.data(),&result,sizeof(result)); return true;
   }
   error="Invalid synchronous command/result contract"; return false;
 }
 Renderer::Statistics Renderer::statistics() const {
-  return {state_->pipeline_creations, state_->declaration_definitions,
-          state_->declaration_reuses, state_->draws, state_->pipelines.size(), state_->render_passes_created,
-          state_->clear_load_folds, state_->clear_materializations,
-          state_->resolve_skips, state_->resolve_initializations_merged,
-          state_->guest_constant_skips, state_->guest_constant_audits, state_->guest_constant_mismatches,
-          state_->bindings.calls, state_->bindings.skipped,
-          state_->bindings.residency_calls, state_->bindings.residency_skipped,
-          state_->pipeline_lookups, state_->pipeline_lookup_hits,state_->skipped_pixel_constant_banks,
-          state_->resources.material_statistics().hits,state_->resources.material_statistics().misses,state_->resolve_image_exchanges};
+  const auto scene = state_->scene_renderer.statistics();
+  const auto material = state_->resources.material_statistics();
+  Statistics result;
+  result.pipeline_creations=state_->pipeline_metrics->created.load(std::memory_order_relaxed);
+  result.declaration_definitions=state_->declaration_definitions;
+  result.declaration_reuses=state_->declaration_reuses;
+  result.draws=state_->draws;
+  result.clear_load_folds=state_->clear_load_folds;
+  result.clear_materializations=state_->clear_materializations;
+  result.resolve_skips=state_->resolve_skips;
+  result.resolve_initializations_merged=state_->resolve_initializations_merged;
+  result.pipeline_lookups=state_->pipeline_lookups;
+  result.pipeline_lookup_hits=state_->pipeline_lookup_hits;
+  result.skipped_pixel_constant_banks=state_->skipped_pixel_constant_banks;
+  result.resolve_image_exchanges=state_->resolve_image_exchanges;
+  result.scene_pressure_waits=state_->scene_pressure_waits;
+  result.render_passes_created=scene.render_passes;
+  result.state_calls=scene.bindings.calls;
+  result.state_skips=scene.bindings.skipped;
+  result.residency_calls=scene.bindings.residency_calls;
+  result.residency_skips=scene.bindings.residency_skipped;
+  result.scene_draws=scene.encoded;
+  result.scene_refused=scene.refused;
+  result.scene_encode_ns=scene.encode_ns;
+  result.scene_admitted=scene.admitted;
+  result.scene_segments=scene.sealed_segments;
+  result.scene_task_segments=scene.completed_task_segments;
+  result.scene_passes=scene.render_passes;
+  result.scene_queued=scene.graph.queued;
+  result.scene_peak_segment=scene.peak_segment_items;
+  result.scene_prepare_ns=scene.prepare_ns;
+  result.scene_upload_bytes=scene.uploads.bytes;
+  result.scene_upload_reuses=scene.uploads.reuses;
+  result.scene_geometry_upload_bytes=scene.uploads.geometry_bytes;
+  result.scene_geometry_upload_reuses=scene.uploads.geometry_reuses;
+  result.scene_families=scene.families;
+  result.pipeline_entries=state_->pipelines.size();
+  result.material_binding_hits=material.hits; result.material_binding_misses=material.misses;
+  return result;
 }
-bool Renderer::Finish(std::string& error) {return state_->Flush(true,error);}
-void Renderer::State::FinishScopeProfile() {
-  if(!scope_profile.active()) return;
-  REXLOG_INFO("gta4-metal-profile-scope recording={} scope={} width={} height={} entries={} draws={} overflow={}",
-      scope_profile.recording(),scope_profile.scope(),scope_profile.width(),scope_profile.height(),
-      scope_profile.members().size(),scope_profile.draws(),scope_profile.overflow());
-  for(const auto& value:scope_profile.members()) REXLOG_INFO(
-      "gta4-metal-profile-member recording={} scope={} phase={} vs={:016X} ps={:016X} variant={:X} samples={} draws={} vertices={} indices={}",
-      scope_profile.recording(),scope_profile.scope(),value.key.phase,value.key.vertex,value.key.pixel,
-      value.key.variant,value.key.samples,value.draws,value.vertices,value.indices);
-  scope_profile.End();
+std::vector<std::shared_ptr<const gta4_native::scene::Packet>> Renderer::scene_packets() const {
+  return state_->scene_capture.Snapshot();
+}
+gta4_native::scene::Statistics Renderer::scene_statistics() const { return state_->scene_capture.statistics(); }
+bool Renderer::ConfigureSceneLimits(size_t bytes, size_t observations) {
+  return state_->scene_capture.Configure(bytes, observations);
+}
+bool Renderer::CompleteSceneTask(const scene::TaskCompleted& task,const gta4_native::GpuPassOrigin& origin,
+    std::string& error) {
+  const ScopedSceneFrameRecording recording(state_->frame_scene);
+  return state_->scene_renderer.CompleteTask(task,origin,error);
+}
+bool Renderer::Finish(std::string& error) {
+  const ScopedSceneFrameRecording recording(state_->frame_scene);
+  return state_->Flush(true,error);
 }
 void Renderer::State::ProfileRead(const std::shared_ptr<TextureResource>& texture,uint32_t kind) {
   if(!profile_enabled || !texture || !texture->gpu_produced) return;

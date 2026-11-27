@@ -13,6 +13,8 @@
 #include <rex/logging.h>
 #include <rex/memory.h>
 #include "graphics/gta4_metal/resources.h"
+#include "graphics/gta4_metal/scene_frame.h"
+#include "graphics/gta4_metal/scene_native_pass.h"
 #include "ui/metal/context.h"
 
 static void Check(bool value,const std::string& message) {if(!value) throw std::runtime_error(message);}
@@ -27,6 +29,9 @@ static void Check(bool value,const std::string& message) {if(!value) throw std::
 #include "metal_texture_preparation_cases.inc"
 #include "metal_vertex_conversion_cache_cases.inc"
 #include "metal_guest_access_cases.inc"
+#include "metal_reviewed_resource_cases.inc"
+#include "metal_scene_resource_validation_cases.inc"
+#include "metal_scene_texture_publication_cases.inc"
 
 int main(int argc, char** argv) {
   @autoreleasepool {
@@ -54,7 +59,11 @@ int main(int argc, char** argv) {
       std::string error;
       auto context=ui::metal::MetalContext::Create(error); Check(bool(context),error);
       ResourceStore resources(context,guest); resources.BeginFrame();
+      ExerciseRequiredTexturePriority();
       ExerciseTexturePreparation(context, memory);
+      ExercisePublishedTexturePreparation(context,memory);
+      ExerciseReviewedResources(context,memory);
+      ExerciseSceneContentValidation(context,memory);
       ExerciseVertexConversionRetention(context, memory);
       ExerciseTextureChannels(context, resources);
       ExerciseBufferPressure(context, memory);

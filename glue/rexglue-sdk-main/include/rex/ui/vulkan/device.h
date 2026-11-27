@@ -44,6 +44,8 @@ class VulkanDevice {
   const std::string& dlss_unavailable_reason() const { return dlss_unavailable_reason_; }
   bool dlss_frame_generation_extensions_enabled() const { return dlss_fg_extensions_enabled_; }
   const std::string& dlss_frame_generation_unavailable_reason() const { return dlss_fg_unavailable_reason_; }
+  bool xess_extensions_enabled() const { return xess_extensions_enabled_; }
+  const std::string& xess_unavailable_reason() const { return xess_unavailable_reason_; }
 
   // If functionality from higher API versions is used, increase this.
   // This is for VkApplicationInfo.
@@ -354,6 +356,8 @@ class VulkanDevice {
   std::string dlss_unavailable_reason_;
   bool dlss_fg_extensions_enabled_ = false;
   std::string dlss_fg_unavailable_reason_;
+  bool xess_extensions_enabled_ = false;
+  std::string xess_unavailable_reason_;
 
   VkDevice device_ = nullptr;
 

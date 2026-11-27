@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -93,8 +94,19 @@ class History {
   Frame previous_{};
   bool valid_ = false;
 };
-inline std::array<float, 2> Jitter(uint64_t sequence) {
-  const uint32_t index = uint32_t(sequence % 32) + 1;
+// Halton cycle length per Apple/AMD temporal-upscaling guidance: about eight
+// samples per OUTPUT pixel, 8 * (output / input)^2. Native-resolution TAA
+// therefore converges on a short cycle that matches its ~10-frame history
+// window, instead of seeing a biased slice of a long 32-phase sequence.
+inline uint32_t JitterPhases(uint32_t input_width, uint32_t input_height, uint32_t output_width,
+                             uint32_t output_height) {
+  if (!input_width || !input_height) return 8;
+  const double ratio = std::max({1.0, double(output_width) / input_width,
+                                 double(output_height) / input_height});
+  return uint32_t(std::clamp(std::ceil(8.0 * ratio * ratio), 8.0, 64.0));
+}
+inline std::array<float, 2> Jitter(uint64_t sequence, uint32_t phases = 32) {
+  const uint32_t index = uint32_t(sequence % std::max<uint32_t>(phases, 1)) + 1;
   auto halton = [](uint32_t n, uint32_t radix) {
     float value = 0, weight = 1;
     for (; n; n /= radix) {

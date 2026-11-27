@@ -6,6 +6,11 @@
 #include <rex/graphics/gta4_native/environmental_data.h>
 
 namespace rex::graphics::gta4_native {
+struct SunShaftDiagnostics {
+  const char* reason = "eligible";
+  uint64_t missing_fields = 0;
+  float clip_w = 0;
+};
 struct SunShaftParameters {
   std::array<float, 2> screen_position{};
   std::array<float, 4> view_sun_projection{}, depth_projection{};
@@ -28,17 +33,26 @@ struct SunShaftPushConstants {
 static_assert(sizeof(SunShaftPushConstants) == 96);
 
 inline SunShaftParameters BuildSunShaftParameters(const EnvironmentalDataV2* data,
-                                                  const std::array<float, 4>& dof) {
+    const std::array<float, 4>& dof, SunShaftDiagnostics* diagnostics = nullptr) {
   SunShaftParameters result;
+  if(diagnostics)*diagnostics={};
+  const auto reject=[&](const char* reason) {
+    if(diagnostics)diagnostics->reason=reason;
+    return SunShaftParameters{};
+  };
   constexpr uint64_t required = EnvironmentalFieldBit(EnvironmentalField::kSunDirection) |
       EnvironmentalFieldBit(EnvironmentalField::kViewProjectionMatrix) |
       EnvironmentalFieldBit(EnvironmentalField::kViewMatrix) |
       EnvironmentalFieldBit(EnvironmentalField::kProjectionMatrix) |
       EnvironmentalFieldBit(EnvironmentalField::kCameraAltitude) |
       EnvironmentalFieldBit(EnvironmentalField::kSunShaftIntensity);
-  if (!data || (data->valid_fields & required) != required ||
-      !ValidEnvironmentalData(*data) || !std::isfinite(dof[0]) || !std::isfinite(dof[1]) ||
-      dof[0] <= 0 || dof[1] <= dof[0] || data->sun_shafts_intensity <= 0) return result;
+  if(!data)return reject("missing-environment");
+  if(diagnostics)diagnostics->missing_fields=required&~data->valid_fields;
+  if((data->valid_fields&required)!=required)return reject("missing-required-environment-fields");
+  if(!ValidEnvironmentalData(*data))return reject("invalid-environment-data");
+  if(!std::isfinite(dof[0])||!std::isfinite(dof[1])||dof[0]<=0||dof[1]<=dof[0])
+    return reject("invalid-depth-projection");
+  if(data->sun_shafts_intensity<=0)return reject("authored-intensity-zero");
   const auto& direction = data->sun_direction;
   std::array<float, 4> clip{};
   for (size_t column = 0; column < 4; ++column) {
@@ -47,12 +61,15 @@ inline SunShaftParameters BuildSunShaftParameters(const EnvironmentalDataV2* dat
       result.view_sun_projection[column] += direction[row] * data->view_matrix[row * 4 + column];
     }
   }
-  if (!std::isfinite(clip[3]) || clip[3] <= 1.0e-6f ||
-      std::abs(data->projection_matrix[0]) <= 1.0e-6f ||
-      std::abs(data->projection_matrix[5]) <= 1.0e-6f) return {};
+  if(diagnostics)diagnostics->clip_w=clip[3];
+  if(!std::isfinite(clip[3]))return reject("nonfinite-sun-clip-w");
+  if(clip[3]<=1.0e-6f)return reject("sun-behind-camera-or-at-eye-plane");
+  if(std::abs(data->projection_matrix[0])<=1.0e-6f||std::abs(data->projection_matrix[5])<=1.0e-6f)
+    return reject("degenerate-projection-scale");
   result.screen_position = {clip[0] / clip[3] * 0.5f + 0.5f,
                             -clip[1] / clip[3] * 0.5f + 0.5f};
-  if (!std::isfinite(result.screen_position[0]) || !std::isfinite(result.screen_position[1])) return {};
+  if (!std::isfinite(result.screen_position[0]) || !std::isfinite(result.screen_position[1]))
+    return reject("nonfinite-sun-screen-position");
   result.view_sun_projection[3] = data->projection_matrix[0];
   constexpr uint64_t fog_fields = EnvironmentalFieldBit(EnvironmentalField::kFogDensity) |
       EnvironmentalFieldBit(EnvironmentalField::kFogHeightFalloff) |
@@ -66,6 +83,7 @@ inline SunShaftParameters BuildSunShaftParameters(const EnvironmentalDataV2* dat
   result.horizon_fade = fog ? std::max(horizon, altitude) : 1.0f;
   result.intensity = data->sun_shafts_intensity;
   result.valid = result.horizon_fade > 0;
+  if(!result.valid&&diagnostics)diagnostics->reason="horizon-and-altitude-fade-zero";
   return result;
 }
 

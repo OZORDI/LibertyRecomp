@@ -25,7 +25,7 @@ class Scope {
 bool Requested() {
   const auto upscaler = rex::cvar::GetFlagByName("gta4_native_upscaler");
   return UsesTemporalAntiAliasing(GetActiveAntiAliasingMode()) ||
-         upscaler == "metalfx" || upscaler == "fsr3" || upscaler == "dlss";
+         upscaler == "metalfx" || upscaler == "fsr3" || upscaler == "dlss" || upscaler == "xess";
 }
 void Begin(uint8_t* base, uint32_t device, uint32_t viewport) {
   const bool requested=Requested();
@@ -66,7 +66,7 @@ void Begin(uint8_t* base, uint32_t device, uint32_t viewport) {
       gta4::temporal_boundary::DeclaredBoundary(base,device,next.sequence,
           viewport-gta4::temporal_boundary::kViewportOffset):gta4::temporal_boundary::Decision{};
   const auto upscaler = rex::cvar::GetFlagByName("gta4_native_upscaler");
-  if (upscaler == "fsr3" || upscaler == "dlss") {
+  if (upscaler == "fsr3" || upscaler == "dlss" || upscaler == "xess") {
     TemporalUpscalerResult provider;
     if (!QueryNativeTemporalUpscaler(next.output_width, next.output_height, next.sequence, provider) ||
         provider.status != TemporalUpscalerStatus::kReady ||
@@ -77,7 +77,9 @@ void Begin(uint8_t* base, uint32_t device, uint32_t viewport) {
     }
     if (boundary) next.jitter = provider.jitter;
   } else if (boundary) {
-    next.jitter = rex::graphics::gta4_metal::temporal::Jitter(next.sequence);
+    next.jitter = rex::graphics::gta4_metal::temporal::Jitter(
+        next.sequence, rex::graphics::gta4_metal::temporal::JitterPhases(
+                           next.width, next.height, next.output_width, next.output_height));
   }
   next.flags = (boundary?kTemporalJitterApplied:0) | (camera->reversed ? kTemporalDepthReversed : 0);
   {
@@ -132,7 +134,8 @@ void Event(TemporalEvent event) {
   }
   SubmitNativeCommand(command);
 }
-void Draw(uint8_t* base, uint32_t device) {
+void Draw(uint8_t* base, uint32_t device, std::span<const uint8_t> replay_vertex = {}) {
+  scene_host::Draw(base, device, replay_vertex);
   if (!enabled.load(std::memory_order_acquire) || !device)
     return;
   TemporalCommand c;

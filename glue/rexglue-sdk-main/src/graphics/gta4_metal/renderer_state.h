@@ -1,5 +1,11 @@
 #pragma once
 #include "renderer.h"
+#include "../gta4_native/scene/input.h"
+#include "scene_capture.h"
+#include "scene_renderer.h"
+#include "scene_frame.h"
+#include "scene_native_pass.h"
+#include "scene_resource_tracking.h"
 #include "resources.h"
 #include "guest_state.h"
 #include "../gta4_native/core/geometry.h"
@@ -12,7 +18,6 @@
 #include "frame_work_qos.h"
 #include "encoder_bindings.h"
 #include "constant_upload_cache.h"
-#include "guest_constant_tracking.h"
 #include "profile_records.h"
 #include "render_phase_stack.h"
 #include "../../ui/metal/context.h"
@@ -32,6 +37,30 @@
 
 namespace rex::graphics::gta4_metal {
 struct Renderer::State {
+  const scene::ViewInput* operation_view = nullptr;
+  SceneCapture scene_capture;
+  SceneRenderer scene_renderer;
+  std::shared_ptr<scene::Budget> frame_scene_budget=std::make_shared<scene::Budget>(67108864);
+  std::shared_ptr<SceneFrameRecording> frame_scene;
+  SceneFrameRecording::Statistics frame_scene_totals{};
+  bool ConsumeScene(ScenePublicationPoint,uint64_t,std::string&);
+  // Void pass-break callbacks can seal queued scene work. Latch any failure so
+  // their caller cannot commit or accept more title work after a partial encode.
+  std::string scene_failure;
+  SceneResourceTracking scene_resource_tracking;
+  uint64_t scene_occurrence = 0;
+  uint64_t scene_allocation_diagnostics = 0;
+  struct AuxiliaryVersion { __weak id<MTLTexture> image = nil; uint64_t serial = 0; };
+  std::array<AuxiliaryVersion,64> scene_auxiliary_versions{};
+  AuxiliaryVersion* SceneAuxiliary(id<MTLTexture> image) {
+    for (auto& version : scene_auxiliary_versions) if (version.image == image) return &version;
+    for (auto& version : scene_auxiliary_versions) if (!version.image) {
+      version.image=image; version.serial=0; return &version;
+    }
+    return nullptr;
+  }
+  gta4_native::GpuPassOrigin execution_origin{};
+  scene::Context scene_context{};
   struct Key {
     std::array<uint64_t,64> words{};
     bool operator==(const Key&) const = default;
@@ -46,42 +75,22 @@ struct Renderer::State {
     uint32_t color_mask=0;
     bool temporal_motion=false,temporal_reactive=false,temporal_ui=false,temporal_jitter=false;
   };
-  struct PipelineBuild {
-    std::mutex mutex;
-    std::condition_variable wake;
-    id<MTLRenderPipelineState> state = nil;
-    std::string error;
-    bool complete = false;
-  };
   struct Pipeline {
-    id<MTLRenderPipelineState> state=nil;
-    std::shared_ptr<PipelineBuild> build;
+    std::shared_ptr<ScenePipeline> request;
     ShaderMetadata vertex,pixel;
     bool has_pixel=false,temporal_variant=false;
     uint64_t variant=0;
     std::array<uint32_t,gta4_native::kVertexStreamCount> strides{};
   };
-  // Guest, shared and descriptor banks retain their latest exact source bytes
-  // to reject unchanged values before hashing or inspecting immutable uploads.
-  struct ConstantBank {
-    std::array<uint8_t, 4096> source;
-    const uint8_t* source_view=nullptr;
-    size_t size = 0;
-    ui::metal::UploadSlice upload;
-  };
-  std::array<ConstantBank, 4> constant_banks;
-  bool cache_constant_sources = true,cache_material_bindings=true;
-  GuestConstantTracking guest_constants;
-  bool track_guest_constants = true, audit_guest_constants = false;
-  bool guest_constant_tracking_failed = false;
-  uint64_t guest_constant_skips = 0, guest_constant_audits = 0, guest_constant_mismatches = 0;
-  uint64_t constant_last_hits = 0, constant_hash_hits = 0, constant_upload_bytes = 0;
+  bool cache_material_bindings=true;
+  uint64_t scene_pressure_waits = 0;
   uint64_t skipped_pixel_constant_banks=0;
   std::shared_ptr<ui::metal::MetalContext> context;
   GuestMemory memory;
   ui::Presenter* presenter=nullptr;
   ResourceStore resources;
-  ShaderCache stock,overrides,temporal_stock,temporal_overrides;
+  std::shared_ptr<ShaderCache> stock,overrides,temporal_stock,temporal_overrides;
+  std::shared_ptr<ScenePipelineMetrics> pipeline_metrics=std::make_shared<ScenePipelineMetrics>();
   temporal::Live temporal_scene;
   bool temporal_enabled=false,temporal_upscale=false,temporal_generation=false;
   PostProcessing post_processing;
@@ -91,11 +100,11 @@ struct Renderer::State {
   id<MTLBuffer> fusion_cloud_mask = nil;
   uint32_t fusion_cloud_width = 0, fusion_cloud_height = 0;
   bool fusion_cloud_ready = false;
+  uint64_t fusion_cloud_serial = 0;
   uint32_t postfx_half_scene_handle = 0;
   ui::metal::FrameRing frames;
   ui::metal::FrameRing::Slot* frame=nullptr;
   id<MTLCommandBuffer> commands=nil;
-  id<MTLRenderCommandEncoder> render=nil;
   id<MTLLibrary> native_library=nil;
   std::array<id<MTLTexture>,4> fallback_textures{};
   id<MTLSamplerState> fallback_sampler=nil;
@@ -104,23 +113,22 @@ struct Renderer::State {
   PipelineLookupMemo<Key, Pipeline> pipeline_lookup;
   bool cache_pipeline_lookup = true;
   uint64_t pipeline_lookups = 0, pipeline_lookup_hits = 0;
-  std::unordered_map<Key,id<MTLDepthStencilState>,KeyHash> depth_states;
+  std::unordered_map<Key,std::shared_ptr<SceneDepthState>,KeyHash> depth_states;
   std::unordered_map<std::string,id<MTLRenderPipelineState>> utility_pipelines;
-  ConstantUploadCache<ui::metal::UploadSlice> constants;
   std::unordered_map<uint32_t,ShaderMetadata> shaders;
   std::unordered_map<uint32_t,VertexDeclaration> declarations;
+  std::weak_ptr<const scene::LayoutInput> last_scene_layout;
+  uint64_t last_scene_layout_identity = 0;
   std::array<gta4_native::SurfaceDescriptor,gta4_native::kRenderTargetCount> color_bindings{};
   gta4_native::SurfaceDescriptor depth_binding{};
   std::array<VertexStream,gta4_native::kVertexStreamCount> streams{};
   uint32_t vertex_shader=0,pixel_shader=0,declaration=0,index_buffer=0,device=0;
   uint64_t next_declaration=1,submitted=0,draws=0,resolves=0,clears=0;
-  uint64_t pipeline_creations = 0, declaration_definitions = 0, declaration_reuses = 0;
-  uint64_t pipeline_ready = 0, pipeline_waits = 0;
-  uint64_t render_passes_created = 0;
+  uint64_t declaration_definitions = 0, declaration_reuses = 0;
   // Bounded diagnostics: color slots, depth, extent, or an external pass break.
   std::array<uint64_t, 128> pass_breaks{};
   uint32_t pass_details_logged = 0;
-  uint64_t frame_draws=0,frame_resolves=0,frame_clears=0;
+  uint64_t frame_draws=0,frame_geometry=0,frame_resolves=0,frame_clears=0;
   struct TargetObservation {
     uint64_t draws = 0;
     uint32_t color = 0, depth = 0, width = 0, height = 0;
@@ -131,6 +139,7 @@ struct Renderer::State {
   std::array<TargetObservation, size_t(gta4_native::RenderPhase::kCompositePostFx) + 1> target_observations{};
   bool traced_scene = false;
   uint64_t content_serial=0;
+  uint64_t frame_first_content_serial=0,postfx_explicit_resolves=0;
   uint64_t resolve_skips=0, resolve_initializations_merged=0,resolve_image_exchanges=0;
   id<MTLBuffer> readback_buffer=nil;
   std::shared_ptr<TextureResource> PrepareTexture(uint32_t handle,
@@ -139,7 +148,14 @@ struct Renderer::State {
   gta4_native::ModernShaderFramePolicy modern;
   gta4_native::ModernShaderDiagnostics modern_diagnostics;
   ModernSkyProbe sky_probe;
-  id<MTLBuffer> sky_visibility = nil;
+  enum class ModernProbeStage : uint8_t {
+    kFogBefore, kFogAfter, kCompositeInput, kCompositeAfter, kTemporalInput,
+    kTemporalOutput, kPostFxInput, kPostFxOutput, kTitleFrontbuffer, kTemporalFinal, kMailbox,
+    kDofHalf, kDofDepth, kDofMask, kDofStipple, kDofBokeh, kDofTent, kDofCombine, kCount
+  };
+  std::array<uint32_t,size_t(ModernProbeStage::kCount)> modern_probe_counts{};
+  void ProbeModernImage(id<MTLTexture>, ModernProbeStage, uint64_t shader = 0,
+                        uint32_t handle = 0, uint64_t generation = 0);
   uint64_t diagnostic_command = 0;
   std::string_view diagnostic_point = "submit";
   uint32_t diagnostic_texture_stage = UINT32_MAX, diagnostic_texture_handle = 0;
@@ -149,15 +165,12 @@ struct Renderer::State {
   gta4_native::EnvironmentalDataV2 environment{};
   RenderPhaseStack phases;
   Targets active_targets;
-  EncoderBindings bindings;
   bool cache_encoder_state = true;
-  bool profile_enabled = false;
+  bool profile_enabled = false,cadence_active=false;
+  uint64_t record_begin_ns=0,frame_slot_wait_ns=0,cadence_skip_reports=0;
   uint64_t profile_origin_ns = 0;
-  uint64_t next_scope = 0;
-  ScopeProfile scope_profile;
   ResolveProfile resolve_profile;
   void ProfileRead(const std::shared_ptr<TextureResource>& texture,uint32_t kind);
-  void FinishScopeProfile();
   void FinishResolveProfile();
   bool ready=false;
   bool capture_attempted = false, capture_active = false;
@@ -177,7 +190,7 @@ struct Renderer::State {
   void FireSnapshot(id<MTLTexture>, std::string_view label, uint32_t handle = 0,
                     bool per_draw = false, bool full = false);
   void FireTargets(const Targets&, std::string_view label, bool per_draw = false);
-  void FireBeforeDraw(const Targets&, const FixedState&, const Pipeline&, std::span<const uint8_t>,
+  void FireBeforeDraw(const Targets&, const FixedState&, const Pipeline&, const scene::Input&,
                       uint32_t primitive, uint32_t count, int32_t base_vertex);
   void FireAfterDraw(const Targets&);
   void FirePhase(const gta4_native::RenderPhaseMarkerCommand&);
@@ -196,16 +209,21 @@ struct Renderer::State {
   bool Begin(std::string& error);
   void EndRender();
   bool Flush(bool wait,std::string& error);
-  bool CaptureTargets(std::span<const uint8_t>,uint32_t color_mask,bool depth,Targets&,std::string&);
-  bool BeginRender(const Targets&,std::string& error);
+  bool CaptureTargets(const scene::ViewInput&,uint32_t color_mask,bool depth,Targets&,std::string&);
   Pipeline* DrawPipeline(const Targets&,const FixedState&,const VertexDeclaration&,bool up,uint32_t stride,std::string&);
-  bool CompletePipeline(Pipeline&, std::string&);
+  std::shared_ptr<SceneDepthState> DescribeDepthState(const FixedState&,bool attachment,std::string&);
   id<MTLDepthStencilState> DepthState(const FixedState&,bool attachment,std::string&);
-  ui::metal::UploadSlice Upload(std::span<const uint8_t>,bool swap,std::string&);
-  bool Draw(const gta4_native::CommandHeader&,std::span<const std::byte>,std::string&);
+  bool CaptureSceneInput(const scene::Input&, std::string&);
+  // Level 1 lean record path (scene_lean.mm); kIneligible leaves no effect.
+  enum class LeanResult { kIneligible, kRecorded, kFailed };
+  LeanResult RecordLeanDraw(const scene::Input&, const SceneDraw&, uint32_t requested_colors,
+                            uint32_t draw_depth, const Targets&, std::string&);
+  bool UseSceneLayout(const std::shared_ptr<const scene::LayoutInput>&, std::string&);
+  bool CaptureLegacyDraw(const gta4_native::CommandHeader&, std::span<const std::byte>, std::string&);
   bool Clear(const gta4_native::ClearCommand&,std::string&);
   bool ClearSurface(const std::shared_ptr<SurfaceResource>&,uint32_t aspects,
       const gta4_native::ResolveRectangle&,const std::array<float,4>&,float depth,uint32_t stencil,std::string&);
+  bool ResolveWithTemporal(const gta4_native::ResolveCommand&,std::string&);
   bool Resolve(const gta4_native::ResolveCommand&,std::string&);
   bool Handoff(const gta4_native::DepthSurfaceHandoffCommand&,std::string&);
   bool Present(const gta4_native::PresentCommand&,std::string&);

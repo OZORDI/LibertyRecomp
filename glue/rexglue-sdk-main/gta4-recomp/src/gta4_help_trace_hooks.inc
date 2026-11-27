@@ -395,22 +395,22 @@ extern "C" void sub_821BD538(PPCContext& ctx, uint8_t* base) {
   HelpExecute(ctx, base, 0x820014DC, __imp__sub_821BD538);
 }
 static void AspectTraceSolidQuad(PPCContext& ctx, uint8_t* base) {
-  if (!g_help_call || g_help_execution) { __imp__sub_8227E948(ctx, base); return; }
-  HelpImmediate(ctx, base, "solid-quad", LoadU32(base, ctx.r7.u32), __imp__sub_8227E948);
+  if (!g_help_call || g_help_execution) { scene_procedures::Execute<0x8227E948>(ctx, base); return; }
+  HelpImmediate(ctx, base, "solid-quad", LoadU32(base, ctx.r7.u32), scene_procedures::Execute<0x8227E948>);
 }
 extern "C" void sub_8227E948(PPCContext& ctx, uint8_t* base) {
   gta4::aspect::DrawQuad(ctx, base, AspectTraceSolidQuad, false);
 }
 static void AspectTraceTexturedQuad(PPCContext& ctx, uint8_t* base) {
-  if (!g_help_call || g_help_execution) { __imp__sub_8227EA50(ctx, base); return; }
+  if (!g_help_call || g_help_execution) { scene_procedures::Execute<0x8227EA50>(ctx, base); return; }
   const uint32_t color_pointer = LoadU32(base, ctx.r1.u32 + 84);
-  HelpImmediate(ctx, base, "textured-quad", LoadU32(base, color_pointer), __imp__sub_8227EA50);
+  HelpImmediate(ctx, base, "textured-quad", LoadU32(base, color_pointer), scene_procedures::Execute<0x8227EA50>);
 }
 extern "C" void sub_8227EA50(PPCContext& ctx, uint8_t* base) {
   gta4::aspect::DrawQuad(ctx, base, AspectTraceTexturedQuad, true);
 }
 static void AspectTraceWindow(PPCContext& ctx, uint8_t* base) {
-  HelpImmediate(ctx, base, "window", ctx.r7.u32, __imp__sub_8224D1E0);
+  HelpImmediate(ctx, base, "window", ctx.r7.u32, scene_procedures::Execute<0x8224D1E0>);
 }
 extern "C" void sub_8224D1E0(PPCContext& ctx, uint8_t* base) {
   gta4::aspect::DrawWindow(ctx, base, AspectTraceWindow);

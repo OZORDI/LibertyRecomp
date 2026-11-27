@@ -402,7 +402,14 @@ bool FsrUpscalerVulkan::Configure(const Configuration& configuration) {
   create = {};
   create.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
   create.header.pNext = &state.backend.header;
-  create.flags = FFX_UPSCALE_ENABLE_DEBUG_CHECKING;
+  // The Vulkan path supplies no title exposure texture; without one FSR
+  // assumes exposure 1.0 for linear HDR. Use FSR's own exposure (AMD's
+  // default) and never combine it with a supplied texture. Debug checking
+  // costs per-frame validation and logging, so it is limited to dev builds.
+  create.flags = FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;
+#if !defined(NDEBUG)
+  create.flags |= FFX_UPSCALE_ENABLE_DEBUG_CHECKING;
+#endif
   if (configuration.hdr) create.flags |= FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE;
   if (configuration.reversed_depth) create.flags |= FFX_UPSCALE_ENABLE_DEPTH_INVERTED;
   if (configuration.infinite_depth) create.flags |= FFX_UPSCALE_ENABLE_DEPTH_INFINITE;
@@ -443,7 +450,7 @@ bool FsrUpscalerVulkan::Encode(VkCommandBuffer command, const FrameInput& frame,
   dispatch.color = Wrap(frame.color);
   dispatch.depth = Wrap(frame.depth);
   dispatch.motionVectors = Wrap(frame.motion);
-  dispatch.exposure = Wrap(frame.exposure);
+  dispatch.exposure = {};  // FFX_UPSCALE_ENABLE_AUTO_EXPOSURE owns exposure.
   dispatch.reactive = Wrap(frame.reactive);
   dispatch.transparencyAndComposition = Wrap(frame.composition);
   dispatch.output = Wrap(frame.output, true);
@@ -567,7 +574,10 @@ bool FsrFrameGenerationVulkan::Configure(const Configuration& configuration, VkF
   create = {};
   create.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
   create.header.pNext = &state.backend.header;
-  create.flags = FFX_FRAMEGENERATION_ENABLE_DEBUG_CHECKING;
+  create.flags = 0;
+#if !defined(NDEBUG)
+  create.flags |= FFX_FRAMEGENERATION_ENABLE_DEBUG_CHECKING;
+#endif
   if (configuration.hdr) create.flags |= FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE;
   if (configuration.reversed_depth) create.flags |= FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED;
   if (configuration.infinite_depth) create.flags |= FFX_FRAMEGENERATION_ENABLE_DEPTH_INFINITE;

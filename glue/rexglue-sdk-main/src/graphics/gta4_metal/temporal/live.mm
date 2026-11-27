@@ -1,3 +1,4 @@
+#include "../scene_native_pass.h"
 #include "live.h"
 #include <rex/logging.h>
 #include <algorithm>
@@ -5,12 +6,12 @@
 #include "projection.h"
 namespace rex::graphics::gta4_metal::temporal {
 namespace {
-void Dispatch(id<MTLComputeCommandEncoder> e, id<MTLComputePipelineState> p, NSUInteger w,
+void Dispatch(NativeComputePass& work, id<MTLComputePipelineState> p, NSUInteger w,
               NSUInteger h) {
   const NSUInteger x = p.threadExecutionWidth,
                    y = std::max<NSUInteger>(
                        1, std::min<NSUInteger>(8, p.maxTotalThreadsPerThreadgroup / x));
-  [e dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(x, y, 1)];
+  work.grid=MTLSizeMake(w,h,1);work.group=MTLSizeMake(x,y,1);
 }
 }  // namespace
 bool Live::Initialize(std::shared_ptr<ui::metal::MetalContext> c, std::string& error) {
@@ -29,7 +30,7 @@ bool Live::Initialize(std::shared_ptr<ui::metal::MetalContext> c, std::string& e
   return pipeline(@"liberty_temporal_export_depth", depth_export_) &&
          pipeline(@"liberty_temporal_copy_color", color_copy_) &&
          pipeline(@"liberty_temporal_exposure_hint", exposure_hint_) &&
-         pipeline(@"liberty_temporal_background_motion", background_motion_) &&
+         pipeline(@"liberty_temporal_finalize_inputs", finalize_) &&
          pipeline(@"liberty_temporal_affine_ui", compose_) &&
          pipeline(@"liberty_temporal_affine_ui_inplace", compose_inplace_);
 }
@@ -62,13 +63,9 @@ bool Live::Clear(id<MTLCommandBuffer> cb, id<MTLTexture> image, double value, st
   p.colorAttachments[0].loadAction = MTLLoadActionClear;
   p.colorAttachments[0].storeAction = MTLStoreActionStore;
   p.colorAttachments[0].clearColor = MTLClearColorMake(value, value, value, value);
-  auto e = [cb renderCommandEncoderWithDescriptor:p];
-  if (!e) {
-    error = "temporal attachment clear failed";
-    return false;
-  }
-  e.label = @"Liberty temporal attachment initialization";
-  [e endEncoding];
+  NativeRenderPass work(p,SceneWorkKind::kTemporal);
+  work.label=@"Liberty temporal attachment initialization";
+  if (!work.Submit(cb,error)) return false;
   return true;
 }
 bool Live::Begin(id<MTLCommandBuffer> cb, const gta4_native::TemporalCommand& c, Method method,
@@ -128,6 +125,8 @@ bool Live::Begin(id<MTLCommandBuffer> cb, const gta4_native::TemporalCommand& c,
                    @"Liberty temporal device depth", error) ||
       !CreateImage(inputs.previous_depth, MTLPixelFormatR32Float, c.width, c.height,
                    @"Liberty expected previous surface depth", error) ||
+      !CreateImage(inputs.quality, MTLPixelFormatR8Unorm, c.width, c.height,
+                   @"Liberty temporal motion quality", error) ||
       !CreateImage(converted_, MTLPixelFormatRGBA16Float, c.width, c.height,
                    @"Liberty linear temporal input", error) ||
       !CreateImage(ui_add, MTLPixelFormatRGBA16Float, c.width, c.height,
@@ -138,7 +137,10 @@ bool Live::Begin(id<MTLCommandBuffer> cb, const gta4_native::TemporalCommand& c,
   // Configure only at Resolve, after execution has supplied the real camera.
   // Configuring from scheduler data here can recreate the scaler each frame
   // if its depth convention differs from the subsequently adopted camera.
-  if (!Clear(cb, inputs.motion, 0, error) || !Clear(cb, inputs.reactive, 1, error) ||
+  // Reactive is color instability only (0 = stable). Undrawn or uncovered
+  // pixels are identified by the -1 expected previous depth instead, and the
+  // finalize pass marks any without a correspondence fully reactive.
+  if (!Clear(cb, inputs.motion, 0, error) || !Clear(cb, inputs.reactive, 0, error) ||
       !Clear(cb, inputs.previous_depth, -1, error)) return false;
   frame_generation = generation;
   active = true;
@@ -155,17 +157,13 @@ bool Live::CaptureDepth(id<MTLCommandBuffer> cb, std::string& error) {
   // A resolve may clear this guest attachment after exporting it. Preserve
   // the pre-clear snapshot until a later actual scene depth write invalidates it.
   if (depth_captured) return true;
-  auto e = [cb computeCommandEncoder];
-  if (!e) {
-    error = "temporal depth export encoder failed";
-    return false;
-  }
-  e.label = @"Liberty snapshot of actual scene depth";
-  [e setComputePipelineState:depth_export_];
-  [e setTexture:source atIndex:0];
-  [e setTexture:inputs.depth atIndex:1];
-  Dispatch(e, depth_export_, source.width, source.height);
-  [e endEncoding];
+  NativeComputePass work;
+  work.label = @"Liberty snapshot of actual scene depth";
+  work.pipeline=depth_export_;
+  work.inputs.TextureAt(source,0);
+  work.inputs.TextureAt(inputs.depth,1);
+  Dispatch(work, depth_export_, source.width, source.height);
+  if (!work.Submit(cb,error)) {return false;}
   depth_captured = true;
   last_depth_serial = depth_source->content_serial;
   return true;
@@ -176,46 +174,51 @@ bool Live::CopyColor(id<MTLCommandBuffer> cb, id<MTLTexture> source, id<MTLTextu
     error = "invalid temporal color copy";
     return false;
   }
-  auto e = [cb computeCommandEncoder];
-  if (!e) {
-    error = "temporal color copy encoder failed";
-    return false;
-  }
-  e.label = @"Liberty temporal color conversion";
-  [e setComputePipelineState:color_copy_];
-  [e setTexture:source atIndex:0];
-  [e setTexture:dest atIndex:1];
-  [e setBytes:offset.data() length:sizeof(offset) atIndex:0];
-  Dispatch(e, color_copy_, dest.width, dest.height);
-  [e endEncoding];
+  NativeComputePass work;
+  work.label = @"Liberty temporal color conversion";
+  work.pipeline=color_copy_;
+  work.inputs.TextureAt(source,0);
+  work.inputs.TextureAt(dest,1);
+  work.inputs.BytesAt(offset.data(),sizeof(offset),0);
+  Dispatch(work, color_copy_, dest.width, dest.height);
+  if (!work.Submit(cb,error)) {return false;}
   return true;
 }
-bool Live::CompleteBackgroundMotion(id<MTLCommandBuffer> cb, std::string& error) {
-  if (!adopted_camera || !background_history_valid_ || metadata.camera_cut) return true;
+bool Live::FinalizeInputs(id<MTLCommandBuffer> cb, std::string& error) {
+  // Runs for every resolved scene, after the last scene draw: it is the only
+  // writer of motion quality and the final owner of reactive/missing motion.
+  const bool continuous = adopted_camera && !metadata.camera_cut;
   struct Parameters {
-    std::array<float,16> transform;
+    std::array<float,16> background, camera;
     std::array<float,2> jitter, half_pixel;
-    uint32_t width, height, reversed, padding;
+    uint32_t width, height, reversed, flags;
+    float estimated_reactive, padding0;
+    std::array<float,2> padding1;
   };
-  static_assert(sizeof(Parameters)==96);
-  const Parameters p{background_transform_,metadata.jitter,camera_half_pixel,
-                      config.input_width,config.input_height,config.depth_reversed,0};
-  auto e=[cb computeCommandEncoder];
-  if(!e){error="background motion encoder creation failed";return false;}
-  e.label=@"Liberty infinite-background camera motion";
-  [e setComputePipelineState:background_motion_];
-  [e setTexture:inputs.depth atIndex:0];
-  [e setTexture:inputs.motion atIndex:1];
-  [e setTexture:inputs.previous_depth atIndex:2];
-  [e setBytes:&p length:sizeof(p) atIndex:0];
-  Dispatch(e,background_motion_,config.input_width,config.input_height);
-  [e endEncoding];
-  return true;
+  static_assert(sizeof(Parameters)==176);
+  Parameters p{background_transform_,camera_transform_,metadata.jitter,camera_half_pixel,
+               config.input_width,config.input_height,config.depth_reversed,
+               (continuous&&background_history_valid_?1u:0u)|(continuous&&camera_history_valid_?2u:0u),
+               // MetalFX has no separate quality input. A mild floor limits
+               // ghosting if a camera-only estimate belongs to a moving object.
+               config.method==Method::kMetalFx?kEstimatedReactiveMetalFx:0.0f,0,{}};
+  NativeComputePass work;
+  work.label=@"Liberty temporal input completion (environment/camera motion, reactive, quality)";
+  work.pipeline=finalize_;
+  work.inputs.TextureAt(inputs.depth,0);
+  work.inputs.TextureAt(inputs.motion,1);
+  work.inputs.TextureAt(inputs.previous_depth,2);
+  work.inputs.TextureAt(inputs.reactive,3);
+  work.inputs.TextureAt(inputs.quality,4);
+  work.inputs.BytesAt(&p,sizeof(p),0);
+  Dispatch(work,finalize_,config.input_width,config.input_height);
+  return work.Submit(cb,error);
 }
 bool Live::SetExposure(id<MTLCommandBuffer> cb, id<MTLTexture> adaptation, float exposure,
                        float tone_scale, std::string& error) {
   inputs.exposure = nil;
-  if (config.method != Method::kMetalFx) return true;
+  // MetalFX requires this hint. Native TAA uses it, when present, to weight
+  // HDR samples by displayed contribution; without it TAA assumes unit gain.
   const bool float_readable = adaptation && ([&] {
     switch (adaptation.pixelFormat) {
       case MTLPixelFormatR8Unorm: case MTLPixelFormatRG8Unorm:
@@ -241,16 +244,15 @@ bool Live::SetExposure(id<MTLCommandBuffer> cb, id<MTLTexture> adaptation, float
   }
   if (!CreateImage(exposure_, MTLPixelFormatR16Float, 1, 1,
                    @"Liberty title-adapted MetalFX exposure", error)) return false;
-  auto e = [cb computeCommandEncoder];
-  if (!e) { error = "temporal exposure encoder creation failed"; return false; }
-  e.label = @"Liberty exposure from title adaptation";
+  NativeComputePass work;
+  work.label = @"Liberty exposure from title adaptation";
   const std::array<float, 2> factors{exposure, tone_scale};
-  [e setComputePipelineState:exposure_hint_];
-  [e setTexture:adaptation atIndex:0];
-  [e setTexture:exposure_ atIndex:1];
-  [e setBytes:factors.data() length:sizeof(factors) atIndex:0];
-  Dispatch(e, exposure_hint_, 1, 1);
-  [e endEncoding];
+  work.pipeline=exposure_hint_;
+  work.inputs.TextureAt(adaptation,0);
+  work.inputs.TextureAt(exposure_,1);
+  work.inputs.BytesAt(factors.data(),sizeof(factors),0);
+  Dispatch(work, exposure_hint_, 1, 1);
+  if (!work.Submit(cb,error)) {return false;}
   inputs.exposure = exposure_;
   return true;
 }
@@ -261,21 +263,27 @@ id<MTLTexture> Live::Resolve(id<MTLCommandBuffer> cb, id<MTLTexture> scene, std:
   composite_seen = true;
   if (!scene || scene.textureType != MTLTextureType2D || scene.sampleCount != 1 ||
       scene.width != config.input_width || scene.height != config.input_height) {
-    ResetHistory();
+    ResetHistory(scene ? fmt::format("composite scene {}x{} samples={} is not the {}x{} temporal input",
+                                     scene.width, scene.height, scene.sampleCount,
+                                     config.input_width, config.input_height)
+                       : std::string("composite has no scene color"));
     error = "temporal composite has no current single-sample scene color";
     return nil;
   }
   // Metadata describes the planned jitter. Only emitted scene draws establish
   // that it actually reached this image; menus and skipped draws must not move.
+  // A scene without any jittered draw is a consistently unjittered sample,
+  // not a broken one: describe it as zero jitter and keep temporal history,
+  // instead of resetting it whenever the title boundary was not associated.
   if (!jittered_draws) {
     metadata.jitter = {};
-    metadata.jitter_applied = false;
+    metadata.jitter_applied = true;
   }
   if (config.method == Method::kMetalFx && !inputs.exposure) {
     error = "temporal scene exposure/adaptation contract is unavailable";
   } else if (!depth_source || !depth_source->image || !world_draws) {
     error = "temporal scene depth/motion is incomplete";
-  } else if (CaptureDepth(cb, error) && CompleteBackgroundMotion(cb, error) &&
+  } else if (CaptureDepth(cb, error) && FinalizeInputs(cb, error) &&
              CopyColor(cb, scene, converted_, error)) {
     inputs.color = converted_;
     if (aa_.Configure(context_->device, library_, config, OwnedTextureBudget(context_->device), error) &&
@@ -286,7 +294,7 @@ id<MTLTexture> Live::Resolve(id<MTLCommandBuffer> cb, id<MTLTexture> scene, std:
     }
   }
   fallback_reason = error;
-  ResetHistory();
+  ResetHistory("resolve failed: " + error);
   resolved_ = {};
   // This boundary still has scene-only color. Compensate raster jitter while
   // resizing the CURRENT scene, then let the original composite and HUD run.
@@ -370,18 +378,14 @@ bool Live::RecoverComposite(id<MTLCommandBuffer> cb,
   // Keep the guest target coherent too, including for HUD blend modes which
   // cannot be represented by our optional separated UI path. A blit requires
   // no shader-write usage on the original render target.
-  auto copy = [cb blitCommandEncoder];
-  if (!copy) { error = "executed composite recovery copy failed"; return false; }
-  copy.label = @"Liberty scene recovery before original HUD";
-  [copy copyFromTexture:recovered_composite_ sourceSlice:0 sourceLevel:0
-           sourceOrigin:MTLOriginMake(0, 0, 0)
-             sourceSize:MTLSizeMake(source.width, source.height, 1)
-              toTexture:source destinationSlice:0 destinationLevel:0
-      destinationOrigin:MTLOriginMake(0, 0, 0)];
-  [copy endEncoding];
+  NativeBlitPass copy(SceneWorkKind::kTemporal);
+  copy.label=@"Liberty scene recovery before original HUD";
+  copy.CopyTexture(recovered_composite_,0,0,MTLOriginMake(0,0,0),
+      MTLSizeMake(source.width,source.height,1),source,0,0,MTLOriginMake(0,0,0));
+  if (!copy.Submit(cb,error)) return false;
   ++surface->content_serial;
   surface->initialized = true;
-  ResetHistory();
+  ResetHistory("unrecognized executed composite recovered spatially");
   resolved_ = {};
   spatial_fallback = composite_seen = composite_ready_ = true;
   final_scene = spatial_output_;
@@ -400,19 +404,15 @@ bool Live::StartUi(id<MTLCommandBuffer> cb, std::string& error) {
 bool Live::Compose(id<MTLCommandBuffer> cb, id<MTLTexture> scene, id<MTLTexture> dest,
                    std::string& error) {
   if (!scene || !dest || !ui_active) return false;
-  auto e = [cb computeCommandEncoder];
-  if (!e) {
-    error = "temporal UI composition encoder failed";
-    return false;
-  }
-  e.label = @"Liberty current HUD after temporal reconstruction";
-  [e setComputePipelineState:compose_];
-  [e setTexture:scene atIndex:0];
-  [e setTexture:ui_add atIndex:1];
-  [e setTexture:ui_transmit atIndex:2];
-  [e setTexture:dest atIndex:3];
-  Dispatch(e, compose_, dest.width, dest.height);
-  [e endEncoding];
+  NativeComputePass work;
+  work.label = @"Liberty current HUD after temporal reconstruction";
+  work.pipeline=compose_;
+  work.inputs.TextureAt(scene,0);
+  work.inputs.TextureAt(ui_add,1);
+  work.inputs.TextureAt(ui_transmit,2);
+  work.inputs.TextureAt(dest,3);
+  Dispatch(work, compose_, dest.width, dest.height);
+  if (!work.Submit(cb,error)) {return false;}
   return true;
 }
 id<MTLTexture> Live::ResampleHalf(id<MTLCommandBuffer> cb, id<MTLTexture> source,
@@ -428,18 +428,14 @@ id<MTLTexture> Live::ResampleHalf(id<MTLCommandBuffer> cb, id<MTLTexture> source
   return half_scene_;
 }
 bool Live::ComposeInPlace(id<MTLCommandBuffer> cb, id<MTLTexture> image, std::string& error) {
-  auto e = [cb computeCommandEncoder];
-  if (!e) {
-    error = "generated HUD composition encoder failed";
-    return false;
-  }
-  e.label = @"Liberty HUD on generated frame";
-  [e setComputePipelineState:compose_inplace_];
-  [e setTexture:image atIndex:0];
-  [e setTexture:ui_add atIndex:1];
-  [e setTexture:ui_transmit atIndex:2];
-  Dispatch(e, compose_inplace_, image.width, image.height);
-  [e endEncoding];
+  NativeComputePass work;
+  work.label = @"Liberty HUD on generated frame";
+  work.pipeline=compose_inplace_;
+  work.inputs.TextureAt(image,0);
+  work.inputs.TextureAt(ui_add,1);
+  work.inputs.TextureAt(ui_transmit,2);
+  Dispatch(work, compose_inplace_, image.width, image.height);
+  if (!work.Submit(cb,error)) {return false;}
   return true;
 }
 bool Live::NeedsMotionCoverage() const {
@@ -454,20 +450,53 @@ bool Live::Generate(id<MTLCommandBuffer> cb, InterpolationOutput& output, std::s
   output = {};
   generation_skip_reason.clear();
   if (!active || !frame_generation || !resolved || !final_scene || !ui_active || !ui_exact) {
+    if (active && frame_generation) {
+      generation_skip_reason = !resolved ? "scene was not temporally resolved"
+                             : !ui_exact ? "HUD uses a blend the separated UI path cannot reproduce"
+                                         : "scene has no composited HUD-free output";
+      ++skipped_generation_frames;
+    }
     interpolation_.Reset();
     return true;
   }
-  if (!motion_coverage_complete || !world_draws) {
+  // Apple recommends a base rate of about 30 fps for best quality, but its
+  // pacing sample still interpolates below that (clamping the interval at
+  // 0.1 s). Refuse only past that bound: a slower base rate leaves nothing
+  // coherent to interpolate. History itself resets after 0.25 s.
+  constexpr uint64_t kMaximumBaseIntervalNs = 100000000;
+  if (smoothed_interval_ns_ > kMaximumBaseIntervalNs) {
+    generation_skip_reason = fmt::format("base frame rate {:.1f} fps is below 10 fps",
+                                         1.0e9 / double(smoothed_interval_ns_));
+    ++skipped_generation_frames;
+    interpolation_.Reset();
+    return true;
+  }
+  if (!world_draws) {
+    generation_skip_reason = "scene had no world geometry draws";
+    ++skipped_generation_frames;
+    interpolation_.Reset();
+    return true;
+  }
+  // Soft gates: this frame's midpoint is not presented, but the interpolator
+  // still encodes it so MetalFX history stays continuous. Skipping the encode
+  // would force a history reset, costing the next frame's midpoint as well,
+  // and the reset frame's empty correspondences would then gate later frames.
+  std::string withheld;
+  if (!motion_coverage_complete) {
     // A zero vector denotes a stationary point. Missing object history must
     // not be forwarded as zero motion to an effect without a reactive input.
-    generation_skip_reason = "untracked scene motion or camera coverage is unavailable";
-    interpolation_.Reset();
-    return true;
-  }
-  if (!motion_coverage_.Complete()) {
-    generation_skip_reason = "complete per-pixel motion is unavailable";
-    interpolation_.Reset();
-    return true;
+    withheld = !motion_veto_reason.empty() ? motion_veto_reason : "scene motion is untracked";
+  } else {
+    // Gate on the newest per-pixel validation whose GPU work already finished
+    // (usually one or two frames old) instead of waiting for this frame's: a
+    // synchronous wait here would serialize CPU and GPU every generated frame.
+    const auto verdict = motion_coverage_.LatestCompleted();
+    if (!verdict) {
+      withheld = "no completed per-pixel motion validation yet";
+    } else if (!verdict->Admitted()) {
+      withheld = fmt::format("per-pixel motion incomplete: flags={:X} uncorresponded={}/{} estimated={}",
+                             verdict->flags, verdict->invalid, verdict->pixels, verdict->estimated);
+    }
   }
   if (!interpolation_.Configure(context_->device, library_, config, OwnedTextureBudget(context_->device), error))
     return false;
@@ -476,7 +505,24 @@ bool Live::Generate(id<MTLCommandBuffer> cb, InterpolationOutput& output, std::s
   f.color_domain = ColorDomain::kDisplayPerceptual;
   Inputs in = inputs;
   in.color = final_scene;
-  return interpolation_.Encode(cb, in, {}, f, output, error);
+  // An unjittered scene is described as zero jitter (see Resolve); keep that
+  // description authoritative for interpolation as well.
+  if (!jittered_draws) {
+    f.jitter = {};
+    f.jitter_applied = true;
+  }
+  if (!interpolation_.Encode(cb, in, {}, f, output, error)) return false;
+  if (!withheld.empty()) {
+    output.generated = nil;
+    generation_skip_reason = std::move(withheld);
+    ++skipped_generation_frames;
+  } else if (output.generated) {
+    ++generated_frames;
+  } else {
+    generation_skip_reason = "interpolation history restarted (first frame after a reset)";
+    ++skipped_generation_frames;
+  }
+  return true;
 }
 bool Live::AdoptExecutionCamera() {
   if (!active || !execution_camera_valid) return false;
@@ -492,17 +538,28 @@ bool Live::AdoptExecutionCamera() {
     metadata.field_of_view = camera->field_of_view;
     metadata.aspect = camera->aspect;
     config.depth_reversed = camera->reversed;
-    const auto continuity=camera_history_.Inspect(metadata,true);
+    // Camera continuity depends on frame identity, time and camera only. At
+    // adoption the jitter flag still holds the scheduler's plan, which is false
+    // whenever the title boundary was not associated; that unjittered frame is
+    // still a continuous camera sample and must not reset camera history.
+    Frame camera_frame=metadata;
+    camera_frame.jitter={};
+    camera_frame.jitter_applied=true;
+    const auto continuity=camera_history_.Inspect(camera_frame,true);
     if(previous_camera_valid_&&continuity.accepted&&!continuity.reset){
       const auto transform=BackgroundReprojection(actual_projection,actual_inverse,
                                                    previous_projection_,previous_camera_);
       background_history_valid_=transform.has_value();
       if(transform)background_transform_=*transform;
+      const auto camera=CameraReprojection(actual_projection,actual_inverse,
+                                           previous_projection_,previous_camera_,false);
+      camera_history_valid_=camera.has_value();
+      if(camera)camera_transform_=*camera;
     }
     previous_camera_=actual_inverse;
     previous_projection_=actual_projection;
     previous_camera_valid_=true;
-    if(continuity.accepted)camera_history_.Commit(metadata);
+    if(continuity.accepted)camera_history_.Commit(camera_frame);
     else camera_history_.Reset();
     adopted_camera = true;
   }
@@ -523,16 +580,22 @@ bool Live::IsExecutionCamera() const {
 }
 void Live::Reset() {
   End();
-  ResetHistory();
+  ResetHistory("renderer reset");
   previous_camera_valid_ = false;
   last_time_ns_ = last_epoch_ = last_view_ = smoothed_interval_ns_ = 0;
 }
-void Live::ResetHistory() {
+void Live::ResetHistory(std::string reason) {
+  ++history_resets;
+  if (history_resets <= 40 || history_resets % 200 == 0)
+    REXLOG_INFO("gta4-metal-temporal-reset count={} frame={} world={} reason={}", history_resets,
+                metadata.sequence, world_draws, reason);
+  last_reset_reason = std::move(reason);
   aa_.Reset();
   interpolation_.Reset();
+  motion_coverage_.Forget();
   geometry.Reset();
   camera_history_.Reset();
-  background_history_valid_=false;
+  background_history_valid_=camera_history_valid_=false;
 }
 void Live::End() {
   motion_coverage_.Invalidate();
@@ -544,16 +607,20 @@ void Live::End() {
       REXLOG_WARN("gta4-metal-temporal-uncovered frame={} jittered={} composite={} total={} reason=no-scene-output-before-HUD",
                   metadata.sequence, jittered_draws, composite_seen, uncovered_frames_);
   }
-  if (active && (!resolved || !composite_ready_)) ResetHistory();
+  if (active && (!resolved || !composite_ready_))
+    ResetHistory(!resolved ? fmt::format("scene ended unresolved (world={} composite-seen={})",
+                                         world_draws, composite_seen)
+                           : std::string("scene ended before its composite output"));
   active = ui_active = resolved = depth_captured = adopted_camera = execution_camera_valid = false;
   spatial_fallback = composite_seen = composite_ready_ = false;
-  background_history_valid_=false;
+  background_history_valid_=camera_history_valid_=false;
   camera_half_pixel={};
   composite_shader = 0;
   composite_scene_stage = 0;
   fallback_reason.clear();
   generation_skip_reason.clear();
   motion_coverage_complete = true;
+  motion_veto_reason.clear();
   jitter_decided = jitter_eligible = false;
   inputs.exposure = nil;
   ui_exact = true;

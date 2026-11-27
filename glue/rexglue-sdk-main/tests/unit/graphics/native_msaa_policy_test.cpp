@@ -91,12 +91,20 @@ TEST_CASE("GTA IV unified anti-aliasing exposes only canonical public values") {
   CHECK(ParseAntiAliasingMode("msaa4x_smaa") == AntiAliasingMode::kMsaa4xSmaa);
   CHECK(ParseAntiAliasingMode("ssaa2x") == AntiAliasingMode::kSsaa2x);
   CHECK(ParseAntiAliasingMode("ssaa4x") == AntiAliasingMode::kSsaa4x);
-  CHECK(ParseAntiAliasingMode("ssaa6x") == AntiAliasingMode::kSsaa6x);
   CHECK(ParseAntiAliasingMode("ssaa8x") == AntiAliasingMode::kSsaa8x);
-  CHECK(ParseAntiAliasingMode("ssaa10x") == AntiAliasingMode::kSsaa10x);
-  CHECK(ParseAntiAliasingMode("ssaa12x") == AntiAliasingMode::kSsaa12x);
-  CHECK(ParseAntiAliasingMode("ssaa14x") == AntiAliasingMode::kSsaa14x);
-  CHECK(ParseAntiAliasingMode("ssaa16x") == AntiAliasingMode::kSsaa16x);
+  // Removed factors are not canonical values; saved configs migrate.
+  for (const auto removed : {"ssaa6x", "ssaa10x", "ssaa12x", "ssaa14x", "ssaa16x"})
+    CHECK_FALSE(ParseAntiAliasingMode(removed).has_value());
+  for (bool unified : {false, true}) {
+    const auto six = ResolveAntiAliasingConfiguration("ssaa6x", "off", false, unified);
+    CHECK(six.mode == AntiAliasingMode::kSsaa4x);
+    CHECK(six.compatibility == AntiAliasingCompatibility::kLegacySupersampling);
+    for (const auto high : {"ssaa10x", "ssaa12x", "ssaa14x", "ssaa16x"}) {
+      const auto resolved = ResolveAntiAliasingConfiguration(high, "off", false, unified);
+      CHECK(resolved.mode == AntiAliasingMode::kSsaa8x);
+      CHECK(resolved.compatibility == AntiAliasingCompatibility::kLegacySupersampling);
+    }
+  }
 
   CHECK_FALSE(ParseAntiAliasingMode("spatial").has_value());
   CHECK_FALSE(ParseAntiAliasingMode("2x").has_value());
@@ -132,10 +140,8 @@ TEST_CASE("GTA IV unified anti-aliasing routes supported stage combinations") {
   for (AntiAliasingMode mode : {AntiAliasingMode::kOff, AntiAliasingMode::kFxaa,
                                 AntiAliasingMode::kSmaa, AntiAliasingMode::kMsaa2x,
                                 AntiAliasingMode::kMsaa4x, AntiAliasingMode::kSsaa2x,
-                                AntiAliasingMode::kSsaa4x, AntiAliasingMode::kSsaa6x,
-                                AntiAliasingMode::kSsaa8x, AntiAliasingMode::kSsaa10x,
-                                AntiAliasingMode::kSsaa12x, AntiAliasingMode::kSsaa14x,
-                                AntiAliasingMode::kSsaa16x, AntiAliasingMode::kMsaa4xSmaa}) {
+                                AntiAliasingMode::kSsaa4x, AntiAliasingMode::kSsaa8x,
+                                AntiAliasingMode::kMsaa4xSmaa}) {
     CHECK(IsValidAntiAliasingRoute(GetAntiAliasingRoute(mode)));
   }
 
@@ -158,12 +164,9 @@ TEST_CASE("GTA IV unified anti-aliasing routes supported stage combinations") {
   CHECK(GetAntiAliasingRoute(AntiAliasingMode::kMsaa4x).scene_sample_count == 4u);
   CHECK(GetAntiAliasingRoute(AntiAliasingMode::kSsaa2x).supersampling_pixel_factor == 2u);
   CHECK(GetAntiAliasingRoute(AntiAliasingMode::kSsaa4x).supersampling_pixel_factor == 4u);
-  CHECK(GetAntiAliasingRoute(AntiAliasingMode::kSsaa6x).supersampling_pixel_factor == 6u);
   CHECK(GetAntiAliasingRoute(AntiAliasingMode::kSsaa8x).supersampling_pixel_factor == 8u);
-  CHECK(GetAntiAliasingRoute(AntiAliasingMode::kSsaa10x).supersampling_pixel_factor == 10u);
-  CHECK(GetAntiAliasingRoute(AntiAliasingMode::kSsaa12x).supersampling_pixel_factor == 12u);
-  CHECK(GetAntiAliasingRoute(AntiAliasingMode::kSsaa14x).supersampling_pixel_factor == 14u);
-  CHECK(GetAntiAliasingRoute(AntiAliasingMode::kSsaa16x).supersampling_pixel_factor == 16u);
+  for (uint32_t removed : {6u, 10u, 12u, 14u, 16u})
+    CHECK_FALSE(IsValidAntiAliasingRoute({.supersampling_pixel_factor = removed}));
 }
 
 TEST_CASE("GTA IV unified anti-aliasing applies only topology-compatible changes live") {
@@ -181,7 +184,7 @@ TEST_CASE("GTA IV unified anti-aliasing applies only topology-compatible changes
                                       AntiAliasingMode::kSsaa2x));
   CHECK_FALSE(CanApplyAntiAliasingLive(AntiAliasingMode::kSsaa2x,
                                       AntiAliasingMode::kSsaa4x));
-  CHECK_FALSE(CanApplyAntiAliasingLive(AntiAliasingMode::kSsaa16x,
+  CHECK_FALSE(CanApplyAntiAliasingLive(AntiAliasingMode::kSsaa8x,
                                       AntiAliasingMode::kOff));
 }
 
@@ -204,7 +207,7 @@ TEST_CASE("GTA IV hybrid AA composes four scene samples with one SMAA output rou
   CHECK(CanApplyAntiAliasingLive(hybrid, AntiAliasingMode::kMsaa4x));
   for (auto other : {AntiAliasingMode::kOff, AntiAliasingMode::kFxaa,
                      AntiAliasingMode::kSmaa, AntiAliasingMode::kMsaa2x,
-                     AntiAliasingMode::kSsaa4x, AntiAliasingMode::kSsaa16x}) {
+                     AntiAliasingMode::kSsaa4x, AntiAliasingMode::kSsaa8x}) {
     CHECK_FALSE(CanApplyAntiAliasingLive(hybrid, other));
     CHECK_FALSE(CanApplyAntiAliasingLive(other, hybrid));
   }

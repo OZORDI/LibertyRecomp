@@ -32,10 +32,15 @@ int main() {
   assert(!ReconstructionJitter(0, {}, output));
   assert(!ReconstructionJitter(0, output, render));
   Configuration configuration{render, output};
-  assert(std::abs(ReconstructionMipBias(configuration, true) + 2.0f) < 1e-6f);
-  assert(ReconstructionMipBias(configuration, false) == 0);
+  using Provider = TemporalUpscalerProvider;
+  assert(std::abs(ReconstructionMipBias(configuration, Provider::kDlss, true) + 2.0f) < 1e-6f);
+  assert(std::abs(ReconstructionMipBias(configuration, Provider::kFsr3, true) + 2.0f) < 1e-6f);
+  assert(std::abs(ReconstructionMipBias(configuration, Provider::kXess, true) + 1.0f) < 1e-6f);
+  assert(ReconstructionMipBias(configuration, Provider::kDlss, false) == 0);
   configuration.render_extent = output;
-  assert(ReconstructionMipBias(configuration, true) == 0);
+  // Native AA: DLAA / FSR NativeAA keep the -1 bias; XeSS AA mode has none.
+  assert(std::abs(ReconstructionMipBias(configuration, Provider::kDlss, true) + 1.0f) < 1e-6f);
+  assert(ReconstructionMipBias(configuration, Provider::kXess, true) == 0);
 
   CommandCapture capture;
   TemporalCommand instance;

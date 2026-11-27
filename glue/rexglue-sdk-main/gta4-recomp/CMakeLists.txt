@@ -90,7 +90,46 @@ if(APPLE AND LIBERTY_RECOMP_TARGET_PLATFORM STREQUAL "desktop")
     set_source_files_properties("${LIBERTY_DESKTOP_ICON}" PROPERTIES
         MACOSX_PACKAGE_LOCATION "Resources")
 
+    set(scene_triangle_writers "${CMAKE_CURRENT_BINARY_DIR}/gta4_scene_triangle_writers.inc")
+    add_custom_command(OUTPUT "${scene_triangle_writers}"
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/lower_scene_triangle_writers.py"
+                --generated "${CMAKE_CURRENT_SOURCE_DIR}/generated" --output "${scene_triangle_writers}"
+        DEPENDS tools/lower_scene_triangle_writers.py generated/gta4_recomp.16.cpp generated/gta4_recomp.17.cpp
+        VERBATIM)
+
+    set(scene_target_passes "${CMAKE_CURRENT_BINARY_DIR}/gta4_scene_target_passes.inc")
+    add_custom_command(OUTPUT "${scene_target_passes}"
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/lower_scene_target_passes.py"
+                --generated "${CMAKE_CURRENT_SOURCE_DIR}/generated" --output "${scene_target_passes}"
+        DEPENDS tools/lower_scene_target_passes.py generated/gta4_recomp.10.cpp generated/gta4_recomp.32.cpp
+                generated/gta4_recomp.65.cpp generated/gta4_recomp.66.cpp
+        VERBATIM)
+
+    set(scene_screen_dispatch "${CMAKE_CURRENT_BINARY_DIR}/gta4_scene_screen_dispatch.inc")
+    add_custom_command(OUTPUT "${scene_screen_dispatch}"
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/lower_scene_screen_layers.py"
+                --generated "${CMAKE_CURRENT_SOURCE_DIR}/generated" --output "${scene_screen_dispatch}"
+        DEPENDS tools/lower_scene_screen_layers.py generated/gta4_recomp.0.cpp generated/gta4_recomp.10.cpp
+        VERBATIM)
+
+    set(scene_procedures "${CMAKE_CURRENT_BINARY_DIR}/gta4_scene_procedures.inc")
+    add_custom_command(OUTPUT "${scene_procedures}"
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/lower_scene_procedures.py"
+                --generated "${CMAKE_CURRENT_SOURCE_DIR}/generated" --output "${scene_procedures}"
+        DEPENDS tools/lower_scene_procedures.py
+                generated/gta4_recomp.0.cpp generated/gta4_recomp.2.cpp generated/gta4_recomp.4.cpp
+                generated/gta4_recomp.5.cpp generated/gta4_recomp.6.cpp generated/gta4_recomp.9.cpp
+                generated/gta4_recomp.10.cpp generated/gta4_recomp.11.cpp generated/gta4_recomp.12.cpp
+                generated/gta4_recomp.13.cpp generated/gta4_recomp.17.cpp generated/gta4_recomp.18.cpp
+                generated/gta4_recomp.19.cpp generated/gta4_recomp.20.cpp generated/gta4_recomp.32.cpp
+                generated/gta4_recomp.56.cpp generated/gta4_recomp.57.cpp generated/gta4_recomp.65.cpp
+        VERBATIM)
+
     add_executable(LibertyRecomp MACOSX_BUNDLE
+        "${scene_procedures}"
+        "${scene_triangle_writers}"
+        "${scene_screen_dispatch}"
+        "${scene_target_passes}"
         "${LIBERTY_DESKTOP_ICON}"
         src/main.cpp
         src/gta4_app.cpp
@@ -113,6 +152,7 @@ if(APPLE AND LIBERTY_RECOMP_TARGET_PLATFORM STREQUAL "desktop")
         src/gta4_multiplayer_64_hooks.cpp
         src/gta4_online_hooks.cpp
         src/gta4_native_hooks.cpp
+        src/gta4_scene_resources.cpp
         src/gta4_population_hooks.cpp
         src/gta4_streaming_diagnostics.cpp
         src/gta4_streaming_hooks.cpp
@@ -172,10 +212,22 @@ if(APPLE AND LIBERTY_RECOMP_TARGET_PLATFORM STREQUAL "desktop")
     )
     # This hook shares the native temporal camera/history policy headers.
     set_property(SOURCE src/gta4_native_hooks.cpp APPEND PROPERTY INCLUDE_DIRECTORIES
-        "${CMAKE_CURRENT_SOURCE_DIR}/../src")
+        "${CMAKE_CURRENT_SOURCE_DIR}/../src" "${CMAKE_CURRENT_BINARY_DIR}")
 
     set_source_files_properties(src/gta4_sony_feedback.cpp src/gta4_sony_event_hooks.cpp
         PROPERTIES COMPILE_DEFINITIONS GTA4_SONY_PRIMARY_PLAYER_ALIAS)
+
+    # Offer vendor temporal upscalers in the frontend only when this build
+    # contains them; the renderer's capability query still gates each device.
+    if(TARGET rexglue_fidelityfx_vulkan)
+        target_compile_definitions(LibertyRecomp PRIVATE LIBERTY_HAS_FSR3=1)
+    endif()
+    if(TARGET rexglue_dlss_sdk)
+        target_compile_definitions(LibertyRecomp PRIVATE LIBERTY_HAS_DLSS=1)
+    endif()
+    if(TARGET rexglue_xess_sdk)
+        target_compile_definitions(LibertyRecomp PRIVATE LIBERTY_HAS_XESS=1)
+    endif()
 
     target_compile_definitions(LibertyRecomp PRIVATE
         GTA4_TOUCH_PRIMARY_PLAYER_ALIAS=1
@@ -316,6 +368,9 @@ endif()
 
 if(TARGET LibertyRecomp AND COMMAND rexglue_stage_dlss_runtime)
     rexglue_stage_dlss_runtime(LibertyRecomp)
+endif()
+if(TARGET LibertyRecomp AND COMMAND rexglue_stage_xess_runtime)
+    rexglue_stage_xess_runtime(LibertyRecomp)
 endif()
 
 if(TARGET rex::rexglue)

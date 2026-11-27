@@ -82,3 +82,37 @@ fragment DepthStencilValue liberty_copy_depth_stencil_msaa(float4 position [[pos
   uint sample=min(constants.sample_select,depth.get_num_samples()-1);
   return {depth.read(coordinate,sample).x,stencil.read(coordinate,sample).x};
 }
+
+#include "postfx_reduce.metal"
+
+// In-pass form of pack_resolve_color's float16 clamp (flag 1): run as a tile
+// dispatch at the end of the pass that produces an MSAA image resolved through
+// its store action. Clamping each sample before the hardware average gives the
+// shader resolve's result whenever samples are finite.
+template <ushort N> struct SanitizeColor { float4 value [[color(N)]]; };
+template <ushort N>
+kernel void liberty_sanitize_f16_tile(imageblock<SanitizeColor<N>, imageblock_layout_implicit> block,
+                                      ushort2 lid [[thread_position_in_threadgroup]]) {
+  const ushort samples = block.get_num_samples();
+  for (ushort s = 0; s < samples; ++s) {
+    SanitizeColor<N> color = block.read(lid, s, imageblock_data_rate::sample);
+    color.value = select(clamp(color.value, float4(-65504.0f), float4(65504.0f)), float4(0), isnan(color.value));
+    block.write(color, lid, ushort(1u << s));
+  }
+}
+#define LIBERTY_SANITIZE_TILE(N) \
+  template [[host_name("liberty_sanitize_f16_tile" #N)]] kernel void liberty_sanitize_f16_tile<N>( \
+      imageblock<SanitizeColor<N>, imageblock_layout_implicit>, ushort2);
+LIBERTY_SANITIZE_TILE(0) LIBERTY_SANITIZE_TILE(1) LIBERTY_SANITIZE_TILE(2) LIBERTY_SANITIZE_TILE(3)
+LIBERTY_SANITIZE_TILE(4) LIBERTY_SANITIZE_TILE(5) LIBERTY_SANITIZE_TILE(6) LIBERTY_SANITIZE_TILE(7)
+#undef LIBERTY_SANITIZE_TILE
+
+// With identical 4x sample layouts and no rescaling, guest sample indices
+// address the four physical samples at the same texel.
+fragment float4 liberty_resolve_average_4x(float4 position [[position]],
+    texture2d_ms<float> source [[texture(0)]], constant CopyDepthConstants& c [[buffer(0)]]) {
+  const uint2 pixel = uint2(c.source_origin + int2(position.xy) - c.destination_origin);
+  const float4 average = (source.read(pixel, 0) + source.read(pixel, 1) +
+                          source.read(pixel, 2) + source.read(pixel, 3)) * 0.25f;
+  return pack_resolve_color(average, c);
+}

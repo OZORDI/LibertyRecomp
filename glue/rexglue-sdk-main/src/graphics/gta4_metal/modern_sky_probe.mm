@@ -1,3 +1,4 @@
+#include "scene_native_pass.h"
 #include "modern_sky_probe.h"
 #include <rex/logging.h>
 #include <algorithm>
@@ -33,10 +34,12 @@ std::string Error(NSError* error, const char* fallback) {
   return error ? std::string(error.localizedDescription.UTF8String) : fallback;
 }
 }
-std::shared_ptr<ModernSkyProbe::Capture> ModernSkyProbe::Start(id<MTLDevice> device,
-    id<MTLCommandBuffer> commands, id<MTLTexture> image, std::string context, std::string& error) {
+bool ModernSkyProbe::Prepare(id<MTLDevice> device,
+    id<MTLCommandBuffer> commands, id<MTLTexture> image, std::string& error) {
   if (!commands || !image || (image.textureType != MTLTextureType2D &&
-      image.textureType != MTLTextureType2DMultisample)) { error="unsupported sky probe texture"; return {}; }
+      image.textureType != MTLTextureType2DMultisample) ||
+      image.storageMode == MTLStorageModeMemoryless ||
+      !(image.usage & MTLTextureUsageShaderRead)) { error="unsupported or unreadable probe texture"; return false; }
   if (!single_ || !multisample_) {
     NSError* failure = nil;
     auto options = [MTLCompileOptions new]; options.fastMathEnabled = NO;
@@ -46,6 +49,11 @@ std::shared_ptr<ModernSkyProbe::Capture> ModernSkyProbe::Start(id<MTLDevice> dev
     multisample_ = [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"sky_msaa"] error:&failure];
     if (!single_ || !multisample_) { error=Error(failure,"sky probe pipeline creation failed"); return {}; }
   }
+  return true;
+}
+std::shared_ptr<ModernSkyProbe::Capture> ModernSkyProbe::Start(id<MTLDevice> device,
+    id<MTLCommandBuffer> commands, id<MTLTexture> image, std::string context, std::string& error) {
+  if (!Prepare(device,commands,image,error)) return {};
   auto capture = std::make_shared<Capture>(); capture->context=std::move(context);
   capture->before=[device newBufferWithLength:kSamples*sizeof(std::array<float,4>) options:MTLResourceStorageModeShared];
   if (!capture->before) { error="sky probe allocation failed"; return {}; }
@@ -56,15 +64,67 @@ std::shared_ptr<ModernSkyProbe::Capture> ModernSkyProbe::Start(id<MTLDevice> dev
   if (!Sample(commands,image,capture->before,error)) return {};
   return capture;
 }
+ModernSkyProbe::ImageStatistics ModernSkyProbe::ReadImage(const ImageCapture& capture) {
+  ImageStatistics result;
+  const auto* pixels=static_cast<const std::array<float,4>*>(capture.pixels.contents);
+  result.minimum=std::numeric_limits<float>::infinity();
+  result.maximum=-std::numeric_limits<float>::infinity();
+  for(uint32_t i=0;i<kSamples;++i) {
+    const auto& pixel=pixels[i];
+    const bool upper=i<kColumns*(kRows/3);
+    if(!std::all_of(pixel.begin(),pixel.end(),[](float v){return std::isfinite(v);})) {
+      ++result.invalid; result.upper_invalid+=upper; continue;
+    }
+    bool black=true,negative=false;
+    for(size_t channel=0;channel<3;++channel) {
+      const float value=pixel[channel];
+      black&=std::abs(value)<=0.000001f; negative|=value<0;
+      result.minimum=std::min(result.minimum,value);result.maximum=std::max(result.maximum,value);
+    }
+    result.black+=black;result.upper_black+=upper&&black;result.negative+=negative;
+  }
+  result.top_left=pixels[kColumns+kColumns/4];
+  result.top_center=pixels[kColumns+kColumns/2];
+  result.top_right=pixels[kColumns+3*kColumns/4];
+  result.center=pixels[(kRows/2)*kColumns+kColumns/2];
+  return result;
+}
+std::shared_ptr<ModernSkyProbe::ImageCapture> ModernSkyProbe::Snapshot(id<MTLDevice> device,
+    id<MTLCommandBuffer> commands,id<MTLTexture> image,std::string context,std::string& error) {
+  if(!Prepare(device,commands,image,error))return {};
+  auto capture=std::make_shared<ImageCapture>();
+  capture->context=fmt::format("{} image={:X} format={} extent={}x{} samples={}",context,
+      uint64_t(reinterpret_cast<uintptr_t>((__bridge void*)image)),uint32_t(image.pixelFormat),
+      image.width,image.height,image.sampleCount);
+  capture->pixels=[device newBufferWithLength:kSamples*sizeof(std::array<float,4>) options:MTLResourceStorageModeShared];
+  if(!capture->pixels){error="image probe allocation failed";return {};}
+  if(!Sample(commands,image,capture->pixels,error))return {};
+  [commands addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+    if(completed.status!=MTLCommandBufferStatusCompleted) {
+      REXLOG_ERROR("gta4-modern-exec: backend=metal event=image-gpu-error {} status={} reason={}",
+          capture->context,uint32_t(completed.status),Error(completed.error,"GPU submission failed"));return;
+    }
+    const auto s=ReadImage(*capture);
+    REXLOG_INFO("gta4-modern-exec: backend=metal event=image-gpu {} grid=32x18 black={} invalid={} negative={} "
+        "upper-samples={} upper-black={} upper-invalid={} rgb-min={} rgb-max={} "
+        "top-left={},{},{},{} top-center={},{},{},{} top-right={},{},{},{} center={},{},{},{} "
+        "evidence=sampled-color-not-sky-mask",capture->context,s.black,s.invalid,s.negative,
+        kColumns*(kRows/3),s.upper_black,s.upper_invalid,s.minimum,s.maximum,
+        s.top_left[0],s.top_left[1],s.top_left[2],s.top_left[3],
+        s.top_center[0],s.top_center[1],s.top_center[2],s.top_center[3],
+        s.top_right[0],s.top_right[1],s.top_right[2],s.top_right[3],
+        s.center[0],s.center[1],s.center[2],s.center[3]);
+  }];
+  return capture;
+}
 bool ModernSkyProbe::Sample(id<MTLCommandBuffer> commands,id<MTLTexture> image,
     id<MTLBuffer> output,std::string& error) {
-  auto encoder=[commands computeCommandEncoder];
-  if (!encoder) {error="sky probe compute encoder failed";return false;}
-  encoder.label=@"Modern sky diagnostic: sample target";
-  [encoder setComputePipelineState:image.sampleCount>1?multisample_:single_];
-  [encoder setTexture:image atIndex:0]; [encoder setBuffer:output offset:0 atIndex:0];
-  [encoder dispatchThreads:MTLSizeMake(kSamples,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
-  [encoder endEncoding]; return true;
+  NativeComputePass work;
+  work.label=@"Modern sky diagnostic: sample target";
+  work.pipeline=image.sampleCount>1?multisample_:single_;
+  work.inputs.TextureAt(image,0); work.inputs.BufferAt(output,0,0);
+  work.grid=MTLSizeMake(kSamples,1,1);work.group=MTLSizeMake(32,1,1);
+  if (!work.Submit(commands,error)) {return false;} return true;
 }
 ModernSkyProbe::Statistics ModernSkyProbe::Read(const Capture& c) {
   Statistics result;

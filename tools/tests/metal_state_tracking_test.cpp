@@ -1,9 +1,9 @@
 #include <cassert>
 #include <cstdio>
 #include <thread>
+#include "../../glue/rexglue-sdk-main/gta4-recomp/src/gta4_scene_raster.h"
 #include <rex/memory/access_epoch.h>
 #include "graphics/gta4_metal/guest_access_cache.h"
-#include "graphics/gta4_metal/guest_constant_tracking.h"
 
 static void CheckStridedPermissionReuse() {
   using rex::graphics::gta4_metal::GuestAccessCache;
@@ -43,7 +43,45 @@ static void CheckStridedPermissionReuse() {
   }
 }
 
+static void CheckSceneRaster() {
+  using namespace rex::graphics::gta4_native::core;
+  using G = gta4::scene_producer::RasterGroup;
+  gta4::scene_producer::RasterInputs raster;
+  std::array<uint8_t, kScissorBottomOffset + sizeof(uint32_t)> device{};
+  struct Update { G group; size_t start, bytes; };
+  constexpr Update changes[] = {
+    {G::kSetup,kCullModePackedOffset,4}, {G::kAlpha,kAlphaTestFunctionPackedOffset,4},
+    {G::kBlend,kBlendControlOffset,4}, {G::kBlend,kHardwareBlendPackedOffsets[0],4},
+    {G::kBlend,kHardwareBlendPackedOffsets[1],12}, {G::kAlphaReference,kAlphaReferenceOffset,4},
+    {G::kBlendConstants,kBlendConstantsOffset,16}, {G::kDepth,kDepthStencilPackedOffset,4},
+    {G::kDepth,kDepthEnableOffset,8}, {G::kStencil,kBackStencilWriteMaskOffset-1,8},
+    {G::kClip,kClipControlPackedOffset,4}, {G::kClipPlane,kClipPlane0Offset,16},
+    {G::kBias,kDepthBiasOffset,16}, {G::kMask,kSampleMaskOffset,4},
+    {G::kColor,kPackedColorWriteMaskOffset,4}, {G::kScissor,kPackedWindowOffset,12},
+    {G::kScissor,kScissorEnableOffset,4}, {G::kScissor,kScissorLeftOffset,16},
+    {G::kViewport,kViewportXOffset,24},
+  };
+  raster.Changed(device.data(), G::kAll);
+  for (const auto& change : changes) {
+    for(size_t i = 0; i < change.bytes; ++i) device[change.start+i] = uint8_t(255-i);
+    const auto original = device;
+    raster.Changed(device.data(), change.group);
+    device.fill(0);
+    auto actual = raster.Evaluated(), reference = DecodeFixedState(original);
+    assert(std::bit_cast<uint32_t>(actual.alpha_reference) == std::bit_cast<uint32_t>(reference.alpha_reference));
+    assert(!std::memcmp(actual.blend_constants.data(),reference.blend_constants.data(),sizeof(actual.blend_constants)));
+    actual.alpha_reference = reference.alpha_reference = 0;
+    actual.blend_constants = reference.blend_constants = {};
+    assert(actual == reference);
+    if(change.group == G::kScissor)
+      for(size_t i=0;i<change.bytes;i+=sizeof(uint32_t))
+        assert(raster.Word(change.start+i) == LoadGuestWord(original,change.start+i));
+    device = original;
+  }
+}
+
 int main() {
+  CheckSceneRaster();
   CheckStridedPermissionReuse();
   using namespace rex::graphics::gta4_metal;
   using rex::memory::AccessEpoch;
@@ -89,25 +127,5 @@ int main() {
   for (uint32_t page = 4096; page < 8192; ++page)
     assert(!cache.Find(&epoch, epoch.Read(), page, page, access));
 
-  GuestConstantTracking banks;
-  banks.Observe(1, 0, 0, false);
-  assert(!banks.Clean(0) && !banks.Clean(1));
-  banks.Copied(0); banks.Copied(1);
-  banks.Observe(1, 0, 0, false);
-  assert(banks.Clean(0) && banks.Clean(1));
-  banks.Observe(1, 0, 1, false);  // skipped draw consumes the guest's dirty bits
-  banks.Observe(1, 0, 0, false);  // later draw must still refresh the pixel bank
-  assert(banks.Clean(0) && !banks.Clean(1));
-  banks.Copied(1);
-  banks.Observe(1, UINT64_MAX, UINT64_MAX, false);  // cached-list replay
-  assert(!banks.Clean(0) && !banks.Clean(1));
-  banks.Copied(0); banks.Copied(1);
-  banks.Observe(1, 0, 0, true);  // deferred light constants
-  assert(!banks.Clean(0) && !banks.Clean(1));
-  banks.Copied(0); banks.Copied(1);
-  banks.Observe(2, 0, 0, false);
-  assert(!banks.Clean(0) && !banks.Clean(1));
-  banks.Copied(0); banks.Copied(1); banks.Reset();
-  assert(!banks.Clean(0) && !banks.Clean(1));
   std::puts("metal_state_tracking=passed");
 }

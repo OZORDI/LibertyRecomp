@@ -203,18 +203,19 @@ inline uint32_t LoadGuestWord(std::span<const uint8_t> bytes, size_t offset) {
   std::memcpy(&word,bytes.data()+offset,sizeof(word));
   return __builtin_bswap32(word);
 }
-inline FixedFunctionState DecodeFixedState(std::span<const uint8_t> device_snapshot) {
+inline FixedFunctionState DecodeFixedState(std::span<const uint8_t> device_snapshot, size_t first_offset = 0) {
+  const auto word = [&](size_t offset) { return LoadGuestWord(device_snapshot, offset - first_offset); };
   FixedFunctionState state{};
   // sub_82A50160 installs getter function pointers at device + 548 + state.
   // The getters themselves read these packed, authoritative device fields.
-  const uint32_t depth_stencil = LoadGuestWord(device_snapshot, kDepthStencilPackedOffset);
+  const uint32_t depth_stencil = word(kDepthStencilPackedOffset);
   const uint32_t alpha_test_function =
-      LoadGuestWord(device_snapshot, kAlphaTestFunctionPackedOffset);
-  const uint32_t clip_control = LoadGuestWord(device_snapshot, kClipControlPackedOffset);
-  const uint32_t setup_mode = LoadGuestWord(device_snapshot, kCullModePackedOffset);
-  const uint32_t blend_control = LoadGuestWord(device_snapshot, kBlendControlOffset);
+      word(kAlphaTestFunctionPackedOffset);
+  const uint32_t clip_control = word(kClipControlPackedOffset);
+  const uint32_t setup_mode = word(kCullModePackedOffset);
+  const uint32_t blend_control = word(kBlendControlOffset);
 
-  state.depth_enable = LoadGuestWord(device_snapshot, kDepthEnableOffset);
+  state.depth_enable = word(kDepthEnableOffset);
   state.depth_function = (depth_stencil & 0x00000070) >> 4;
   state.depth_write_enable = (depth_stencil & 0x00000004) >> 2;
   state.depth_clamp_enable = IsNativeDepthClampRequested(clip_control) ? 1u : 0u;
@@ -222,7 +223,7 @@ inline FixedFunctionState DecodeFixedState(std::span<const uint8_t> device_snaps
   state.user_clip_plane_enable_mask = NativeUserClipPlaneEnableMask(clip_control);
   for (uint32_t component = 0; component < state.clip_plane_bits.size(); ++component) {
     state.clip_plane_bits[component] =
-        LoadGuestWord(device_snapshot, kClipPlane0Offset + component * sizeof(uint32_t));
+        word(kClipPlane0Offset + component * sizeof(uint32_t));
   }
   state.negative_one_to_one_clip_space =
       IsNativeNegativeOneToOneClipSpace(clip_control) ? 1u : 0u;
@@ -233,7 +234,7 @@ inline FixedFunctionState DecodeFixedState(std::span<const uint8_t> device_snaps
   state.blend_enable = (blend_control & 0x80000000u) >> 31;
   for (uint32_t target = 0; target < state.blend_controls.size(); ++target) {
     state.blend_controls[target] =
-        LoadGuestWord(device_snapshot, kHardwareBlendPackedOffsets[target]);
+        word(kHardwareBlendPackedOffsets[target]);
   }
   const NativeBlendControlState primary_blend =
       DecodeNativeBlendControl(state.blend_controls[0]);
@@ -246,17 +247,17 @@ inline FixedFunctionState DecodeFixedState(std::span<const uint8_t> device_snaps
   state.blend_operation_alpha = primary_blend.alpha_operation;
   for (uint32_t component = 0; component < state.blend_constants.size(); ++component) {
     state.blend_constants[component] = std::bit_cast<float>(
-        LoadGuestWord(device_snapshot, kBlendConstantsOffset + component * sizeof(uint32_t)));
+        word(kBlendConstantsOffset + component * sizeof(uint32_t)));
   }
 
   state.alpha_test_enable = (alpha_test_function & 0x00000008) >> 3;
   state.alpha_function = alpha_test_function & 0x7;
   state.alpha_reference =
-      std::bit_cast<float>(LoadGuestWord(device_snapshot, kAlphaReferenceOffset));
+      std::bit_cast<float>(word(kAlphaReferenceOffset));
   state.alpha_to_mask_enable = (alpha_test_function & 0x00000010) >> 4;
   state.alpha_to_mask = PackNativeAlphaToMask(alpha_test_function);
 
-  state.stencil_enable = LoadGuestWord(device_snapshot, kStencilEnableOffset);
+  state.stencil_enable = word(kStencilEnableOffset);
   state.two_sided_stencil = (depth_stencil & 0x00000080) >> 7;
   state.stencil_function = (depth_stencil & 0x00000700) >> 8;
   state.stencil_fail = (depth_stencil & 0x00003800) >> 11;
@@ -266,23 +267,23 @@ inline FixedFunctionState DecodeFixedState(std::span<const uint8_t> device_snaps
   state.ccw_stencil_fail = (depth_stencil & 0x03800000) >> 23;
   state.ccw_stencil_pass = (depth_stencil & 0x1C000000) >> 26;
   state.ccw_stencil_depth_fail = (depth_stencil & 0xE0000000) >> 29;
-  state.stencil_reference = device_snapshot[kStencilReferenceOffset];
-  state.stencil_mask = device_snapshot[kStencilMaskOffset];
-  state.stencil_write_mask = device_snapshot[kStencilWriteMaskOffset];
-  state.back_stencil_reference = device_snapshot[kBackStencilReferenceOffset];
-  state.back_stencil_mask = device_snapshot[kBackStencilMaskOffset];
-  state.back_stencil_write_mask = device_snapshot[kBackStencilWriteMaskOffset];
+  state.stencil_reference = device_snapshot[kStencilReferenceOffset - first_offset];
+  state.stencil_mask = device_snapshot[kStencilMaskOffset - first_offset];
+  state.stencil_write_mask = device_snapshot[kStencilWriteMaskOffset - first_offset];
+  state.back_stencil_reference = device_snapshot[kBackStencilReferenceOffset - first_offset];
+  state.back_stencil_mask = device_snapshot[kBackStencilMaskOffset - first_offset];
+  state.back_stencil_write_mask = device_snapshot[kBackStencilWriteMaskOffset - first_offset];
 
-  state.scissor_enable = LoadGuestWord(device_snapshot, kScissorEnableOffset);
+  state.scissor_enable = word(kScissorEnableOffset);
   const NativeDepthBiasFaceState front_depth_bias = {
       (setup_mode & 0x00000800u) != 0,
-      LoadGuestWord(device_snapshot, kSlopeScaledDepthBiasOffset),
-      LoadGuestWord(device_snapshot, kDepthBiasOffset),
+      word(kSlopeScaledDepthBiasOffset),
+      word(kDepthBiasOffset),
   };
   const NativeDepthBiasFaceState back_depth_bias = {
       (setup_mode & 0x00001000u) != 0,
-      LoadGuestWord(device_snapshot, kBackSlopeScaledDepthBiasOffset),
-      LoadGuestWord(device_snapshot, kBackDepthBiasOffset),
+      word(kBackSlopeScaledDepthBiasOffset),
+      word(kBackDepthBiasOffset),
   };
   const NativeDepthBiasSelection depth_bias =
       SelectNativeDepthBias(state.cull_mode, front_depth_bias, back_depth_bias);
@@ -294,20 +295,20 @@ inline FixedFunctionState DecodeFixedState(std::span<const uint8_t> device_snaps
   }
 
   state.color_write_mask =
-      LoadGuestWord(device_snapshot, kPackedColorWriteMaskOffset) & 0xFFFFu;
-  state.sample_mask = LoadGuestWord(device_snapshot, kSampleMaskOffset) & 0xFFFFu;
+      word(kPackedColorWriteMaskOffset) & 0xFFFFu;
+  state.sample_mask = word(kSampleMaskOffset) & 0xFFFFu;
   state.viewport_bits = {
-      LoadGuestWord(device_snapshot, kViewportXOffset),
-      LoadGuestWord(device_snapshot, kViewportYOffset),
-      LoadGuestWord(device_snapshot, kViewportWidthOffset),
-      LoadGuestWord(device_snapshot, kViewportHeightOffset),
-      LoadGuestWord(device_snapshot, kViewportMinDepthOffset),
-      LoadGuestWord(device_snapshot, kViewportMaxDepthOffset),
+      word(kViewportXOffset),
+      word(kViewportYOffset),
+      word(kViewportWidthOffset),
+      word(kViewportHeightOffset),
+      word(kViewportMinDepthOffset),
+      word(kViewportMaxDepthOffset),
   };
   const NativePackedScissorState packed_scissor = DecodeNativePackedScissor(
-      LoadGuestWord(device_snapshot, kPackedScissorTopLeftOffset),
-      LoadGuestWord(device_snapshot, kPackedScissorBottomRightOffset),
-      LoadGuestWord(device_snapshot, kPackedWindowOffset));
+      word(kPackedScissorTopLeftOffset),
+      word(kPackedScissorBottomRightOffset),
+      word(kPackedWindowOffset));
   state.scissor = packed_scissor.rectangle;
   return state;
 }

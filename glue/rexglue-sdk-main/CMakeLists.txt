@@ -237,6 +237,7 @@ endif()
 # Third-party dependencies (vendored sources only)
 add_subdirectory(thirdparty)
 include("${REXGLUE_ROOT}/cmake/rexglue_dlss.cmake")
+include("${REXGLUE_ROOT}/cmake/rexglue_xess.cmake")
 
 # Enable warnings after thirdparty
 add_compile_options(

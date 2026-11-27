@@ -24,9 +24,9 @@ class VulkanScene {
     VkImageAspectFlags barrier_aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
   };
   struct Camera {
-    std::array<float, 16> background_reprojection{};
+    std::array<float, 16> background_reprojection{}, camera_reprojection{};
     std::array<float, 2> jitter{}, half_pixel{};
-    bool reversed = false, background_history = false;
+    bool reversed = false, background_history = false, camera_history = false;
   };
 
   bool Initialize(const ui::vulkan::VulkanDevice*);

@@ -8,6 +8,38 @@
 #include <limits>
 using namespace rex::graphics::gta4_native;
 
+TEST_CASE("Sun shafts distinguish incomplete input from an intentionally inactive sun", "[modern-shaders][fusion]") {
+  EnvironmentalDataV2 e;
+  e.byte_size=sizeof(e);e.source_sequence=1;
+  e.valid_fields=EnvironmentalFieldBit(EnvironmentalField::kSunDirection)|
+      EnvironmentalFieldBit(EnvironmentalField::kViewProjectionMatrix)|
+      EnvironmentalFieldBit(EnvironmentalField::kViewMatrix)|
+      EnvironmentalFieldBit(EnvironmentalField::kProjectionMatrix)|
+      EnvironmentalFieldBit(EnvironmentalField::kCameraAltitude)|
+      EnvironmentalFieldBit(EnvironmentalField::kSunShaftIntensity);
+  e.sun_direction={0,0,1,0};e.sun_shafts_intensity=0.001f;
+  e.view_matrix={1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};
+  e.projection_matrix=e.view_matrix;e.view_projection_matrix=e.view_matrix;
+  e.view_projection_matrix[11]=1;
+  const std::array<float,4> depth{0.05f,4500,0,0};
+  SunShaftDiagnostics trace;
+  REQUIRE(BuildSunShaftParameters(&e,depth,&trace).valid);
+  CHECK(std::string_view(trace.reason)=="eligible");
+  e.valid_fields&=~EnvironmentalFieldBit(EnvironmentalField::kCameraAltitude);
+  CHECK_FALSE(BuildSunShaftParameters(&e,depth,&trace).valid);
+  CHECK(std::string_view(trace.reason)=="missing-required-environment-fields");
+  CHECK(trace.missing_fields==EnvironmentalFieldBit(EnvironmentalField::kCameraAltitude));
+  e.valid_fields|=EnvironmentalFieldBit(EnvironmentalField::kCameraAltitude);
+  e.sun_shafts_intensity=0;
+  CHECK_FALSE(BuildSunShaftParameters(&e,depth,&trace).valid);
+  CHECK(std::string_view(trace.reason)=="authored-intensity-zero");
+  CHECK(trace.missing_fields==0);
+  e.sun_shafts_intensity=0.001f;e.view_projection_matrix[11]=-1;
+  CHECK_FALSE(BuildSunShaftParameters(&e,depth,&trace).valid);
+  CHECK(std::string_view(trace.reason)=="sun-behind-camera-or-at-eye-plane");
+  CHECK(trace.clip_w==-1);
+}
+
 TEST_CASE("Fusion weather uses the authored knots and wraps midnight", "[modern-shaders][fusion]") {
   struct Case { float hour; uint32_t old_weather, new_weather; float blend; std::array<float, 5> expected; };
   // Independently evaluated from the pinned text data with Python double arithmetic.

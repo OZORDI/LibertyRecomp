@@ -16,6 +16,7 @@
 #include <rex/runtime.h>
 
 #include "gta4_init.h"
+#include "gta4_scene_producer.h"
 
 namespace {
 namespace policy = gta4::presentation::policy;
@@ -227,7 +228,7 @@ extern "C" void sub_822CF300(PPCContext& ctx, uint8_t* base) {
   const bool trace = Diagnostics();
   if (caller != policy::kCompositeCaller || (!disable && motion_blur && !trace) ||
       !GuestSpan(base, kEpisode, sizeof(uint32_t))) {
-    __imp__sub_822CF300(ctx, base);
+    gta4::scene_producer::ExecuteFullscreen(ctx, base);
     return;
   }
   const uint32_t episode = REX_LOAD_U32(kEpisode);
@@ -260,5 +261,5 @@ extern "C" void sub_822CF300(PPCContext& ctx, uint8_t* base) {
   // Never change the script FORCE_NOISE_OFF byte or the profile's preference.
   if (selected != requested)
     ctx.r6.u64 = selected;
-  __imp__sub_822CF300(ctx, base);
+  gta4::scene_producer::ExecuteFullscreen(ctx, base);
 }

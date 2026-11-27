@@ -1,4 +1,5 @@
 #include "graphics/gta4_metal/temporal/effects.h"
+#include "graphics/gta4_metal/scene_frame.h"
 #include "graphics/gta4_metal/temporal/geometry_history.h"
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -135,6 +136,14 @@ struct Fixture {
     return pixels;
   }
 };
+// Mirrors native TAA's reversible HDR domain at unit exposure for gray values:
+// filtering and blending happen on v / (1 + luma), then are expanded.
+float HdrCompress(float value) { return value / (1 + value); }
+float HdrExpand(float value) { return value / (1 - value); }
+float HdrBlend(float current, float history, float history_weight) {
+  return HdrExpand((1 - history_weight) * HdrCompress(current) +
+                   history_weight * HdrCompress(history));
+}
 Frame MakeFrame(uint64_t sequence) {
   Frame f;
   f.sequence = sequence;
@@ -340,6 +349,44 @@ void HistoryTests() {
   Check(!pair.Begin(1, 4, true), "stale epoch revived pair");
   std::printf("temporal_history_and_pair_policy=passed\n");
 }
+void DeferredTemporalPublication(Fixture& f) {
+  using namespace rex::graphics::gta4_metal;
+  namespace scene=rex::graphics::gta4_native::scene;
+  std::string error;
+  for (const auto method:{Method::kTaa,Method::kMetalFx}) {
+    const std::array<Pixel,2> colors{{{0.125f,0.375f,0.625f,1},{0.75f,0.25f,0.125f,1}}};
+    auto first=f.Textures(64,64),second=f.Textures(64,64);
+    f.Uniform(first,colors[0]);f.Uniform(second,colors[1]);
+    auto commands=[f.queue commandBuffer];
+    std::array<Output,2> outputs;
+    auto budget=std::make_shared<scene::Budget>(1048576);
+    std::shared_ptr<const FrameScene> publication;
+    {
+      AntiAliasing aa;
+      Check(aa.Configure(f.device,f.library,{64,64,64,64,method,false},16777216,error),error);
+      auto recorder=std::make_shared<SceneFrameRecording>(SceneFrameExecution{commands},budget);
+      const ScopedSceneFrameRecording scope(recorder);
+      for (size_t i=0;i<outputs.size();++i) {
+        auto frame=MakeFrame(i+1);frame.camera_cut=true;frame.exposure=i?4.0f:0.25f;
+        Check(aa.Encode(commands,i?second:first,frame,outputs[i],error),error);
+      }
+      publication=recorder->Publish(ScenePublicationPoint::kPresent,2,error);
+      Check(publication && publication->work.size()>=2,"temporal operations bypassed frame publication");
+      aa.Reset();
+    }
+    Check(RenderFrameScene(*publication,SceneFrameExecution{commands},error),error);
+    publication.reset();
+    const auto a=f.Read(commands,outputs[0].color);
+    const auto b=f.Read([f.queue commandBuffer],outputs[1].color);
+    for (size_t image=0;image<outputs.size();++image)
+      for (const auto& pixel:image?b:a) for (size_t channel=0;channel<4;++channel)
+        Check(std::abs(pixel[channel]-colors[image][channel])<0.012f,
+            "deferred temporal state followed a later producer binding or expired owner");
+    Check(budget->live()==0,"temporal publication retained its consumed operation descriptors");
+  }
+  std::puts("temporal_scene_publication=passed methods=2 distinct_inputs=true later_scaler_state=true producer_destroyed=true");
+}
+
 void ExposureTests(Fixture &f) {
   std::string error;
   AntiAliasing aa;
@@ -583,7 +630,7 @@ void NativeDepthAndFootprintTests(Fixture &f) {
       for (size_t y = 2; y < size - 2; ++y)
         for (size_t x = 2; x < size - 2; ++x) {
           const float wanted = test.reject ? checker[y * size + x][0]
-                                          : (x % 2 ? 0.525f : 0.475f);
+                                          : HdrBlend(checker[y * size + x][0], 0.5f, 0.9f);
           Check(std::abs(pixels[y * size + x][0] - wanted) < 0.003f,
                 std::string("native depth ") + test.name + " reverse=" +
                     std::to_string(reverse) + " xy=" + std::to_string(x) + "," +
@@ -637,7 +684,13 @@ void NativeDepthAndFootprintTests(Fixture &f) {
         commands = [f.queue commandBuffer];
         Check(aa.Encode(commands, in, frame, out, error), error);
         const auto pixels = f.Read(commands, out.color);
-        const float wanted = std::abs(jitter[axis]);
+        // The white feature contributes |jitter| of the tent footprint. A
+        // reactive contributor lowers history weight by its share; other
+        // neighbor invalidity no longer discards the center's valid history
+        // (black, inside the color box), which keeps 90% weight.
+        const float share = std::abs(jitter[axis]) * HdrCompress(1);
+        const float history_weight = invalidity == 0 ? 0.9f * (1 - std::abs(jitter[axis])) : 0.9f;
+        const float wanted = HdrExpand((1 - history_weight) * share);
         Check(std::abs(pixels[center * size + center][0] - wanted) < 0.003f,
               "native thin-edge footprint axis=" + std::to_string(axis) +
                   " phase=" + std::to_string(phase) + " invalidity=" +
@@ -654,8 +707,14 @@ void NativeDepthAndFootprintTests(Fixture &f) {
     auto in = f.Textures(size, size);
     f.Uniform(in, {0.5f, 0.5f, 0.5f, 1});
     std::vector<float> prior_depth(pixels_count, 0.5f);
-    for (size_t y = 0; y < size; ++y) prior_depth[y * size + size / 2 + 1] = 0.2f;
+    std::vector<Pixel> prior_color(pixels_count, Pixel{0.5f, 0.5f, 0.5f, 1});
+    for (size_t y = 0; y < size; ++y) {
+      prior_depth[y * size + size / 2 + 1] = 0.2f;
+      // A distinct occluder color makes any bleed into history measurable.
+      prior_color[y * size + size / 2 + 1] = {1, 1, 1, 1};
+    }
     f.WriteDepth(in.depth, prior_depth);
+    f.WriteColor(in.color, prior_color);
     auto commands = [f.queue commandBuffer];
     Output out;
     Check(aa.Encode(commands, in, MakeFrame(1), out, error), error);
@@ -667,10 +726,72 @@ void NativeDepthAndFootprintTests(Fixture &f) {
     commands = [f.queue commandBuffer];
     Check(aa.Encode(commands, in, MakeFrame(2), out, error), error);
     const auto pixels = f.Read(commands, out.color);
-    Check(std::abs(pixels[(size / 2) * size + size / 2][0] - 0.25f) < 0.003f,
-          "bilinear history reused a neighboring occluder's color");
+    // Only the valid (non-occluder) history texel is resampled. Velocity
+    // 0.25 px lowers the 0.9 history weight by its 1/32 velocity share.
+    const float wanted = HdrBlend(0.25f, 0.5f, 0.9f * (1 - 0.2f * 0.25f / 8));
+    Check(std::abs(pixels[(size / 2) * size + size / 2][0] - wanted) < 0.003f,
+          "history resampling reused a vanished occluder's color actual=" +
+              std::to_string(pixels[(size / 2) * size + size / 2][0]) +
+              " expected=" + std::to_string(wanted));
   }
   std::printf("native_taa_depth_space_and_reconstruction_footprints=passed\n");
+}
+
+// A static feature narrower than a pixel is hit by some jitter phases and
+// missed by others. Native TAA must converge to its coverage instead of
+// alternating between the raw hit and the raw miss (temporal flicker).
+void SubpixelFeatureStability(Fixture &f) {
+  constexpr uint32_t size = 16, column = 8;
+  constexpr size_t count = size * size;
+  constexpr float near_depth = 0.2f, far_depth = 0.5f;
+  std::string error;
+  AntiAliasing aa;
+  Check(aa.Configure(f.device, f.library, {size, size, size, size, Method::kTaa, false},
+                     16u * 1024u * 1024u, error), error);
+  auto in = f.Textures(size, size);
+  f.Uniform(in, {0, 0, 0, 1}, far_depth);
+  std::vector<float> history;
+  for (uint64_t sequence = 1; sequence <= 48; ++sequence) {
+    const auto jitter = Jitter(sequence, 8);
+    std::vector<Pixel> color(count, Pixel{0.05f, 0.05f, 0.05f, 1});
+    std::vector<float> depth(count, far_depth);
+    for (uint32_t y = 0; y < size; ++y) {
+      // Pixel `column` samples unjittered x = column + 0.5 - jitter; the
+      // feature spans [column + 0.3, column + 0.7) (40% coverage).
+      const float sample = column + 0.5f - jitter[0];
+      if (sample >= column + 0.3f && sample < column + 0.7f) {
+        color[y * size + column] = {1, 1, 1, 1};
+        depth[y * size + column] = near_depth;
+      }
+    }
+    f.WriteColor(in.color, color);
+    f.WriteDepth(in.depth, depth);
+    f.WriteDepth(in.previous_depth, depth);  // static: expected previous = current
+    auto frame = MakeFrame(sequence);
+    frame.jitter = jitter;
+    Output out;
+    auto commands = [f.queue commandBuffer];
+    Check(aa.Encode(commands, in, frame, out, error), error);
+    const auto pixels = f.Read(commands, out.color);
+    history.push_back(pixels[(size / 2) * size + column][0]);
+  }
+  double mean = 0, variance = 0, step = 0;
+  const size_t first = 24;
+  for (size_t i = first; i < history.size(); ++i) mean += history[i];
+  mean /= double(history.size() - first);
+  for (size_t i = first; i < history.size(); ++i) {
+    variance += (history[i] - mean) * (history[i] - mean);
+    if (i > first) step = std::max(step, double(std::abs(history[i] - history[i - 1])));
+  }
+  const double deviation = std::sqrt(variance / double(history.size() - first));
+  std::printf("native_taa_subpixel_stability mean=%.4f deviation=%.4f max-step=%.4f\n", mean,
+              deviation, step);
+  // 3 of 8 Halton phases hit the feature. Its converged value in the
+  // compressed HDR domain is ~0.25: neither flashing (old: deviation 0.40,
+  // max step 0.95) nor erased by clipping on missed phases (mean 0.07).
+  Check(mean > 0.2 && mean < 0.3 && deviation < 0.04 && step < 0.08,
+        "a static sub-pixel feature flickers or fades under jitter: mean=" + std::to_string(mean) +
+            " deviation=" + std::to_string(deviation) + " max-step=" + std::to_string(step));
 }
 
 void ConvergenceAndLifetime(Fixture &f) {
@@ -891,9 +1012,11 @@ int main(int argc, char **argv) {
       const auto c = QueryCapabilities(f.device);
       Check(c.temporal && c.interpolation,
             "device lacks requested MetalFX capabilities");
+      DeferredTemporalPublication(f);
       ExposureTests(f);
       AntiAliasingTests(f);
       NativeDepthAndFootprintTests(f);
+      SubpixelFeatureStability(f);
       ConvergenceAndLifetime(f);
       if (argc != 3)
         InterpolationTests(f);

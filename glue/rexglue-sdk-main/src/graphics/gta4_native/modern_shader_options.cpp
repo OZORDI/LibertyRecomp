@@ -10,7 +10,7 @@ REXCVAR_DEFINE_BOOL(gta4_modern_shaders, false, "GTA IV/Graphics/Post-Processing
 REXCVAR_DEFINE_BOOL(gta4_trace_modern_shaders, false, "GTA IV/Diagnostics",
                     "Log Modern shader execution, DoF passes, inputs, skips and periodic counts");
 REXCVAR_DEFINE_BOOL(gta4_trace_modern_shader_gpu, false, "GTA IV/Diagnostics",
-                    "Probe Metal sky draws asynchronously: raster visibility and before/after pixel samples");
+                    "Probe Metal sky visibility and bounded fog/composite/temporal/mailbox pixel samples asynchronously");
 
 namespace rex::graphics::gta4_native {
 ModernShaderSettings ReadModernShaderSettings() {

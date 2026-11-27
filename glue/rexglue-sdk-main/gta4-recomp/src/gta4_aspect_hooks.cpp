@@ -1,5 +1,6 @@
 #include "gta4_aspect_hooks.h"
 #include "gta4_frontend_hooks.h"
+#include "gta4_scene_producer.h"
 
 #include <atomic>
 #include <bit>
@@ -562,8 +563,7 @@ extern "C" void sub_828BD1D8(PPCContext& ctx, uint8_t* base) {
   }
   __imp__sub_828BD1D8(ctx, base);
 }
-extern "C" void sub_828C2290(PPCContext& ctx, uint8_t* base) {
-  using namespace gta4::aspect;
+void gta4::aspect::TransformScreenVertex(PPCContext& ctx) {
   if (emission.active && !baked_font_depth) {
     const auto point = emission.transform.Map(Point{ctx.f1.f64, ctx.f2.f64});
     ctx.f1.f64 = point.x;
@@ -579,6 +579,9 @@ extern "C" void sub_828C2290(PPCContext& ctx, uint8_t* base) {
           0.0, 1.0);
     }
   }
+}
+extern "C" void sub_828C2290(PPCContext& ctx, uint8_t* base) {
+  gta4::aspect::TransformScreenVertex(ctx);
   __imp__sub_828C2290(ctx, base);
 }
 extern "C" void sub_82143C88(PPCContext& ctx, uint8_t* base) {
@@ -586,13 +589,13 @@ extern "C" void sub_82143C88(PPCContext& ctx, uint8_t* base) {
   // Only the actual textured loading layer, not the player's full-output fade quads.
   const auto state = Output();
   if (!state.ready || ctx.lr != 0x821440C0) {
-    __imp__sub_82143C88(ctx, base);
+    gta4::scene_producer::ExecuteScreenLayer(ctx, base, rex::graphics::gta4_native::scene::PassSource::kLoading);
     return;
   }
   const Transform transform = Layout(state.output).Pixels(state.render);
   const Rect quad = transform.Map(Rect{ctx.f1.f64, ctx.f2.f64, ctx.f3.f64, ctx.f4.f64});
   if (!(quad.right > quad.left && quad.bottom > quad.top)) {
-    __imp__sub_82143C88(ctx, base);
+    gta4::scene_producer::ExecuteScreenLayer(ctx, base, rex::graphics::gta4_native::scene::PassSource::kLoading);
     return;
   }
   const Rect clip =
@@ -601,17 +604,17 @@ extern "C" void sub_82143C88(PPCContext& ctx, uint8_t* base) {
   if (Trace())
     REXLOG_INFO("gta4-aspect: fixed-art rect={},{},{},{}", clip.left, clip.top, clip.right,
                 clip.bottom);
-  __imp__sub_82143C88(ctx, base);
+  gta4::scene_producer::ExecuteScreenLayer(ctx, base, rex::graphics::gta4_native::scene::PassSource::kLoading);
 }
 extern "C" void sub_8227F458(PPCContext& ctx, uint8_t* base) {
   using namespace gta4::aspect;
   auto layout = CurrentUi(base);
   if (!layout.active || emission.active || baked_font_depth) {
-    __imp__sub_8227F458(ctx, base);
+    gta4::scene_producer::ExecuteScreenLayer(ctx, base, rex::graphics::gta4_native::scene::PassSource::kSolidHud);
     return;
   }
   if (!layout.render.valid()) {
-    __imp__sub_8227F458(ctx, base);
+    gta4::scene_producer::ExecuteScreenLayer(ctx, base, rex::graphics::gta4_native::scene::PassSource::kSolidHud);
     return;
   }
   const Rect bounds{ctx.f1.f64 / layout.render.width, ctx.f2.f64 / layout.render.height,
@@ -631,7 +634,7 @@ extern "C" void sub_8227F458(PPCContext& ctx, uint8_t* base) {
   }
   TraceLoadingMask(layout, {ctx.f1.f64, ctx.f2.f64, ctx.f3.f64, ctx.f4.f64}, "solid-mask");
   const EmitScope emit({layout.transform.Pixels(layout.render), !layout.transform.identity()});
-  __imp__sub_8227F458(ctx, base);
+  gta4::scene_producer::ExecuteScreenLayer(ctx, base, rex::graphics::gta4_native::scene::PassSource::kSolidHud);
 }
 extern "C" void sub_821F6680(PPCContext& ctx, uint8_t* base) {
   using namespace gta4::aspect;
@@ -715,14 +718,17 @@ ASPECT_HUD_HOOK(sub_821C58E0)
 ASPECT_DC_HOOK(sub_821BCF80)
 ASPECT_DC_HOOK(sub_821BCFA0)
 ASPECT_DC_HOOK(sub_821BD018)
-ASPECT_DC_HOOK(sub_821BD138)
+extern "C" void sub_821BD138(PPCContext& ctx, uint8_t* base) {
+  const gta4::aspect::DcScope scope(ctx, base);
+  gta4::scene_producer::ExecuteRadarCommand(ctx, base);
+}
 ASPECT_DC_HOOK(sub_821BD528)
 #undef ASPECT_DC_HOOK
 extern "C" void sub_821BD218(PPCContext& ctx, uint8_t* base) {
   gta4::aspect::DrawRadarSection(ctx, base, __imp__sub_821BD218);
 }
 extern "C" void sub_821BD238(PPCContext& ctx, uint8_t* base) {
-  gta4::aspect::DrawRadarSection(ctx, base, __imp__sub_821BD238);
+  gta4::aspect::DrawRadarSection(ctx, base, gta4::scene_producer::ExecuteRadarSection);
 }
 extern "C" void sub_822551E0(PPCContext& ctx, uint8_t* base) {
   // This is the menu slider pass, not the footer. The retail compositor
@@ -755,7 +761,7 @@ extern "C" void sub_8227F2E8(PPCContext& ctx, uint8_t* base) {
     TraceLoadingMask(layout, {ctx.f1.f64, ctx.f2.f64, ctx.f3.f64, ctx.f4.f64}, "textured-mask");
   const EmitScope emit({layout.transform.Pixels(layout.render),
                         layout.active && layout.render.valid() && !layout.transform.identity()});
-  __imp__sub_8227F2E8(ctx, base);
+  gta4::scene_producer::ExecuteScreenLayer(ctx, base, rex::graphics::gta4_native::scene::PassSource::kTexturedHud);
 }
 
 extern "C" void sub_821B5C90(PPCContext& ctx, uint8_t* base) {

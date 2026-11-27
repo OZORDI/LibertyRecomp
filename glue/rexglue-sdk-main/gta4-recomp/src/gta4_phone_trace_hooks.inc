@@ -4,7 +4,8 @@
 extern "C" void sub_8267D340(PPCContext& ctx, uint8_t* base) {
   MaybeArmPhoneTrace(base);
   ScopedPhoneTrace scope(PhoneTraceScope::kWorldBuilder, base, ctx.r3.u32, uint32_t(ctx.lr));
-  __imp__sub_8267D340(ctx, base);
+  if (rex::graphics::gta4_native::scene::UsesSceneBackend()) scene_phases::Build<true>(ctx, base);
+  else __imp__sub_8267D340(ctx, base);
 }
 extern "C" void sub_82174AD8(PPCContext& ctx, uint8_t* base) {
   MaybeArmPhoneTrace(base);
@@ -16,6 +17,7 @@ extern "C" void sub_82146790(PPCContext& ctx, uint8_t* base) {
   GTA4_HelpTraceFinalize(base, dc, uint32_t(ctx.lr));
   TraceFadeDcReady(base, dc, uint32_t(ctx.lr));
   __imp__sub_82146790(ctx, base);
+  gta4::scene_identity::Finalize(base, dc, ctx.r13.u32);
   gta4::aspect::FinalizeDc(base, dc);
   if (!PhoneCaptureActive() || !dc ||
       g_phone_context.scope != uint32_t(PhoneTraceScope::kPhoneBuilder)) return;
@@ -78,6 +80,8 @@ extern "C" void sub_828BD648(PPCContext& ctx, uint8_t* base) {
   const uint32_t before = trace ? LoadU32(base, kCurrentViewportGlobal) : 0;
   gta4::aspect::PrepareViewport(ctx, base);
   __imp__sub_828BD648(ctx, base);
+  if (rex::graphics::gta4_native::scene::UsesSceneBackend())
+    scene_host::PublishCamera(base, LoadU32(base, kCurrentViewportGlobal));
   if (trace)
     PhoneTraceLog("viewport-transition", fmt::format("run={} occurrence={} caller={:08X} requested={:08X} apply={} before={:08X} after={:08X} returned={:08X}",
         g_phone_run.load(), g_phone_context.occurrence, caller, requested, apply, before,

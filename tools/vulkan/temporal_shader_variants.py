@@ -42,8 +42,22 @@ struct LibertyTemporalPush {
 static PushConstants g_PushConstants;
 struct LibertyTemporalDraw {
   float2 inputExtent, jitterClip, previousJitterClip;
-  uint validHistory, reactive, uiMode, padding0, padding1, padding2;
+  uint validHistory, reactive, uiMode;
+  float reactiveScale;
+  uint padding1, padding2;
 };
+// Reactive = displayed contribution of a translucent draw (color
+// instability), never motion validity: opaque draws write 0 and missing
+// motion is completed later from expected previous depth (VulkanScene).
+float libertyReactiveContribution(LibertyTemporalDraw temporal, float4 color) {
+  if (temporal.reactive == 0u) return 0.0f;
+  color = select(isfinite(color), clamp(color, 0.0f, 65504.0f), float4(0, 0, 0, 0));
+  float contribution = 1.0f;
+  if (temporal.reactive == 1u) contribution = color.a;
+  if (temporal.reactive == 2u) contribution = max(max(color.r, color.g), color.b);
+  if (temporal.reactive == 3u) contribution = max(max(color.r, color.g), color.b) * color.a;
+  return saturate(contribution) * saturate(temporal.reactiveScale);
+}
 void liberty_temporal_current() {
   g_PushConstants.VertexShaderConstants=libertyPush.VertexShaderConstants;
   g_PushConstants.PixelShaderConstants=libertyPush.PixelShaderConstants;
@@ -79,7 +93,7 @@ DepthOutput shaderMain(DepthInput input) {
   float z=valid?input.previous.z/input.previous.w:-1.0f;
   DepthOutput result;
   result.motion=valid?velocity:float2(0,0);
-  result.reactive=(!valid||temporal.reactive)?1.0f:0.0f;
+  result.reactive=libertyReactiveContribution(temporal,float4(1,1,1,1));
   result.previous=isfinite(z)&&z>=0&&z<=1?z:-1.0f;
   return result;
 }
@@ -159,13 +173,15 @@ PixelShaderOutput shaderMain(Interpolators input,bool iFace : SV_IsFrontFace) {
                     input.libertyCurrentClip.xy/input.libertyCurrentClip.w)*temporal.inputExtent*float2(0.5f,-0.5f);
   valid=valid&&all(isfinite(velocity))&&all(abs(velocity)<=65504.0f);
   result.libertyMotion=valid?velocity:float2(0,0);
-  result.libertyReactive=(!valid||temporal.reactive)?1.0f:0.0f;
+  result.libertyReactive=libertyReactiveContribution(temporal,LIBERTY_REACTIVE_COLOR);
   float z=valid?input.libertyPreviousClip.z/input.libertyPreviousClip.w:-1.0f;
   result.libertyPreviousDepth=isfinite(z)&&z>=0&&z<=1?z:-1.0f;
   return result;
 }
 #endif
 """
+        wrapper=wrapper.replace("LIBERTY_REACTIVE_COLOR",
+            "result.oC0" if re.search(r"float4\s+oC0\s*:\s*SV_Target0", source) else "float4(1,1,1,1)")
         if "SV_IsFrontFace" not in signature:
             wrapper=wrapper.replace("liberty_temporal_original(input,iFace)","liberty_temporal_original(input)")
     return source + wrapper
@@ -177,7 +193,10 @@ def transform_glsl(source: str) -> str:
         raise ValueError("GLSL override does not match its verified push/main contract")
     source = source.replace(marker, "    uint64_t _m2, libertyPreviousVertex, libertyPreviousShared, libertyDraw;\n} _10;")
     source = source.replace("void main()", "void liberty_temporal_original()")
+    color = re.search(r"layout\(location\s*=\s*0\)\s*out\s+vec4\s+(\w+);", source)
+    reactive_color = color[1] if color else "vec4(1.0)"
     return source + """
+layout(buffer_reference, buffer_reference_align = 4) readonly buffer libertyFloatPointer { float value; };
 layout(location=18) in vec4 libertyCurrentClip;
 layout(location=19) in vec4 libertyPreviousClip;
 layout(location=4) out vec2 libertyMotion;
@@ -194,7 +213,15 @@ void main() {
     vec2Pointer(_10.libertyDraw).value*vec2(0.5,-0.5);
   valid=valid&&!any(isnan(velocity))&&!any(isinf(velocity))&&all(lessThanEqual(abs(velocity),vec2(65504)));
   libertyMotion=valid?velocity:vec2(0);
-  libertyReactive=(!valid||uintPointer(_10.libertyDraw+28ul).value!=0u)?1.0:0.0;
+  uint libertyMode=uintPointer(_10.libertyDraw+28ul).value;
+  vec4 libertyColor=""" + reactive_color + """;
+  libertyColor=(any(isnan(libertyColor))||any(isinf(libertyColor)))?vec4(0.0):clamp(libertyColor,0.0,65504.0);
+  float libertyContribution=1.0;
+  if(libertyMode==1u)libertyContribution=libertyColor.a;
+  if(libertyMode==2u)libertyContribution=max(max(libertyColor.r,libertyColor.g),libertyColor.b);
+  if(libertyMode==3u)libertyContribution=max(max(libertyColor.r,libertyColor.g),libertyColor.b)*libertyColor.a;
+  libertyReactive=libertyMode==0u?0.0:clamp(libertyContribution,0.0,1.0)*
+    clamp(libertyFloatPointer(_10.libertyDraw+36ul).value,0.0,1.0);
   float z=valid?libertyPreviousClip.z/libertyPreviousClip.w:-1.0;
   libertyPreviousDepth=!isnan(z)&&!isinf(z)&&z>=0&&z<=1?z:-1.0;
 }

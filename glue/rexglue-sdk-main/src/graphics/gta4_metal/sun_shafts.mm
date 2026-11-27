@@ -1,3 +1,4 @@
+#include "scene_native_pass.h"
 #include "sun_shafts.h"
 #include "../../ui/metal/context.h"
 #include <algorithm>
@@ -70,21 +71,20 @@ id<MTLTexture> SunShafts::Record(const std::shared_ptr<ui::metal::MetalContext>&
     descriptor.colorAttachments[0].texture = destination;
     descriptor.colorAttachments[0].loadAction = MTLLoadActionDontCare;
     descriptor.colorAttachments[0].storeAction = MTLStoreActionStore;
-    auto encoder = [commands renderCommandEncoderWithDescriptor:descriptor];
-    if (!encoder) { error = "Sun shafts render encoder failed"; return nil; }
-    encoder.label = [NSString stringWithFormat:@"Liberty Sun shafts pass %u", pass];
+    NativeRenderPass work(descriptor,SceneWorkKind::kPostProcess);
+    work.label = [NSString stringWithFormat:@"Liberty Sun shafts pass %u", pass];
     const auto push = BuildSunShaftPushConstants(parameters, uint32_t(source.width), uint32_t(source.height),
         uint32_t(destination.width), uint32_t(destination.height), pass);
-    [encoder setRenderPipelineState:pipeline_];
-    [encoder setViewport:MTLViewport{0, 0, double(destination.width), double(destination.height), 0, 1}];
-    [encoder setFragmentBytes:&push length:sizeof(push) atIndex:0];
-    [encoder setFragmentTexture:source atIndex:0];
-    [encoder setFragmentTexture:pass == 3 ? images_[2] : source atIndex:1];
-    [encoder setFragmentTexture:depth atIndex:2];
-    [encoder useResource:cloud_mask usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
-    for (NSUInteger slot = 0; slot < 3; ++slot) [encoder setFragmentSamplerState:sampler_ atIndex:slot];
-    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-    [encoder endEncoding];
+    work.pipeline = pipeline_;
+    work.viewport = MTLViewport{0, 0, double(destination.width), double(destination.height), 0, 1};
+    work.fragment.BytesAt(&push,sizeof(push),0);
+    work.fragment.TextureAt(source,0);
+    work.fragment.TextureAt(pass == 3 ? images_[2] : source,1);
+    work.fragment.TextureAt(depth,2);
+    work.fragment.ResourceUse(cloud_mask,MTLResourceUsageRead);
+    for (NSUInteger slot = 0; slot < 3; ++slot) work.fragment.SamplerAt(sampler_,slot);
+    work.primitive=MTLPrimitiveTypeTriangle;work.first=0;work.count=3;
+    if (!work.Submit(commands,error)) return nil;
   }
   // The caller publishes this private result only on success; scene is never modified.
   return images_[3];

@@ -102,6 +102,7 @@ endif()
 add_library(rexui OBJECT ${REXUI_SOURCES})
 add_library(rex::ui ALIAS rexui)
 rexglue_enable_dlss(rexui)
+rexglue_enable_xess(rexui)
 
 target_include_directories(rexui PUBLIC
     $<BUILD_INTERFACE:${REXGLUE_ROOT}/include>

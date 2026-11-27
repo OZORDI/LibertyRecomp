@@ -18,6 +18,8 @@ void ExerciseResolveContinuity(Fixture& f, uint32_t samples, bool tiled) {
   Check(after.resolve_skips == before.resolve_skips + 1, "Continuity fixture did not hit the resolve cache");
   Check(after.render_passes_created == before.render_passes_created, "Reused resolve broke compatible draws into separate passes");
   for (auto pixel : f.Read(snapshot)) Check(pixel == 0xFF0000FFu, "Preserved encoder changed the resolved source");
+  Check(f.renderer.statistics().render_passes_created == before.render_passes_created + 1,
+        "No-op resolve split the later sealed scene into multiple passes");
   const auto output = f.MakeTexture(false, tiled, xenos::Endian::k8in32);
   CheckGeometryPixels(f, other, output, {1, 1, 1, 1}, "resolve continuity");
   std::printf("resolve_continuity samples=%u tiled=%u passed=true\n", 1u << samples, unsigned(tiled));
@@ -81,7 +83,7 @@ std::vector<uint32_t> OptimizationSequence(Fixture& f,uint32_t samples,bool tile
 }
 void ExerciseOptimizations(memory::Memory& memory,const std::shared_ptr<ui::metal::MetalContext>& context,
                            const std::filesystem::path& shaders) {
-  constexpr const char* policies[]={"gta4_metal_fold_full_clears","gta4_metal_cache_encoder_state","gta4_metal_cache_pipeline_lookup","gta4_metal_cache_constant_sources", "gta4_metal_track_guest_constants", "gta4_metal_async_pipelines", "gta4_metal_prepare_textures"};
+  constexpr const char* policies[]={"gta4_metal_fold_full_clears","gta4_metal_cache_encoder_state","gta4_metal_cache_pipeline_lookup", "gta4_metal_async_pipelines", "gta4_metal_prepare_textures"};
   std::array<std::string,std::size(policies)> saved{};
   for(size_t i=0;i<saved.size();++i)saved[i]=cvar::GetFlagByName(policies[i]);
   for(uint32_t samples=0;samples<3;++samples)for(bool tiled:{false,true}) {

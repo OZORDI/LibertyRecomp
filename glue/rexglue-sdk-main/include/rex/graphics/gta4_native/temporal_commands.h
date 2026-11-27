@@ -15,8 +15,9 @@ inline constexpr uint32_t kCapabilityFsrFrameGeneration = 1u << 5;
 inline constexpr uint32_t kCapabilityDlssFrameGeneration = 1u << 6;
 inline constexpr uint32_t kCapabilityMetalFxTemporalUpscaling = 1u << 7;
 inline constexpr uint32_t kCapabilityNativeTemporalAA = 1u << 8;
+inline constexpr uint32_t kCapabilityXessUpscaling = 1u << 9;
 
-enum class TemporalUpscalerProvider : uint32_t { kFsr3, kDlss };
+enum class TemporalUpscalerProvider : uint32_t { kFsr3, kDlss, kXess };
 enum class TemporalUpscalerQuality : uint32_t {
   kNative, kQuality, kBalanced, kPerformance, kUltraPerformance
 };

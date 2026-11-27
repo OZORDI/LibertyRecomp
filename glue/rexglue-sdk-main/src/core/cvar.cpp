@@ -74,6 +74,14 @@ std::unordered_map<std::string, std::string>& GetCommandLineValuesStorage() {
   return values;
 }
 
+// Values read from the loaded config file, including keys a launch argument
+// overrode. SaveConfig writes these back for command-line cvars so that a
+// per-run override (test/profiling flags) never becomes a saved setting.
+std::unordered_map<std::string, std::string>& GetConfigFileValuesStorage() {
+  static std::unordered_map<std::string, std::string> values;
+  return values;
+}
+
 // Convert flag name to environment variable: gpu_vsync -> REX_GPU_VSYNC
 std::string FlagNameToEnvVar(std::string_view name) {
   std::string result = "REX_";
@@ -107,6 +115,7 @@ void ApplyTomlTable(const toml::table& table, const std::string& prefix) {
 
       {
         std::lock_guard lock(GetRegistryMutex());
+        GetConfigFileValuesStorage()[full_key] = value_str;
         if (GetCommandLineValuesStorage().contains(full_key)) continue;
       }
       if (GetFlagInfo(full_key) == nullptr) {
@@ -497,33 +506,46 @@ std::vector<std::string> ListModifiedFlags() {
   return result;
 }
 
+namespace {
+// Value to persist for one cvar (registry mutex held), or nothing. A cvar
+// still holding its launch-argument value persists the value the config file
+// had (nothing if it had none); a value changed at runtime (menu, overlay)
+// after launch persists as usual.
+std::optional<std::string> PersistedValue(const FlagEntry& entry) {
+  std::string value = entry.getter();
+  const auto& cli = GetCommandLineValuesStorage();
+  if (const auto it = cli.find(entry.name); it != cli.end() && it->second == value) {
+    const auto& file = GetConfigFileValuesStorage();
+    const auto saved = file.find(entry.name);
+    if (saved == file.end()) return std::nullopt;
+    return saved->second;
+  }
+  if (value == entry.default_value) return std::nullopt;
+  return value;
+}
+void AppendToml(std::string& result, const FlagEntry& entry, const std::string& value) {
+  if (entry.type == FlagType::String) {
+    result += entry.name + " = \"" + value + "\"\n";
+  } else {
+    result += entry.name + " = " + value + "\n";
+  }
+}
+}  // namespace
+
 std::string SerializeToTOML() {
   std::lock_guard lock(GetRegistryMutex());
   std::string result;
-  for (const auto& entry : GetRegistryStorage()) {
-    if (entry.getter() != entry.default_value) {
-      if (entry.type == FlagType::String) {
-        result += entry.name + " = \"" + entry.getter() + "\"\n";
-      } else {
-        result += entry.name + " = " + entry.getter() + "\n";
-      }
-    }
-  }
+  for (const auto& entry : GetRegistryStorage())
+    if (const auto value = PersistedValue(entry)) AppendToml(result, entry, *value);
   return result;
 }
 
 std::string SerializeToTOML(std::string_view category) {
   std::lock_guard lock(GetRegistryMutex());
   std::string result;
-  for (const auto& entry : GetRegistryStorage()) {
-    if (entry.category == category && entry.getter() != entry.default_value) {
-      if (entry.type == FlagType::String) {
-        result += entry.name + " = \"" + entry.getter() + "\"\n";
-      } else {
-        result += entry.name + " = " + entry.getter() + "\n";
-      }
-    }
-  }
+  for (const auto& entry : GetRegistryStorage())
+    if (entry.category == category)
+      if (const auto value = PersistedValue(entry)) AppendToml(result, entry, *value);
   return result;
 }
 
@@ -689,6 +711,7 @@ void ResetAllForTesting() {
   ClearPendingRestartFlags();
   GetPendingValuesStorage().clear();
   GetCommandLineValuesStorage().clear();
+  GetConfigFileValuesStorage().clear();
   g_init_done = false;
   g_finalized = false;
 }

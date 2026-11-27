@@ -1,3 +1,4 @@
+#include "scene_native_pass.h"
 #include "renderer_state.h"
 #include "pass_contracts.h"
 
@@ -47,18 +48,17 @@ std::shared_ptr<TextureResource> Renderer::State::PrepareTexture(uint32_t handle
   pass.colorAttachments[0].texture = destination->image;
   pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
   pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-  auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
-  if (!encoder) { error = "Packed depth alias encoder creation failed"; return {}; }
-  encoder.label = @"Liberty packed depth snapshot";
-  [encoder setRenderPipelineState:pipeline];
-  [encoder setViewport:MTLViewport{0, 0, double(destination->image.width), double(destination->image.height), 0, 1}];
-  [encoder setFragmentTexture:source->image atIndex:0];
-  [encoder setFragmentTexture:stencil atIndex:1];
-  [encoder setFragmentSamplerState:fallback_sampler atIndex:0];
-  [encoder setFragmentSamplerState:fallback_sampler atIndex:1];
-  [encoder setFragmentBytes:&constants length:sizeof(constants) atIndex:0];
-  [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-  [encoder endEncoding];
+  NativeRenderPass work(pass,SceneWorkKind::kResolve);
+  work.label = @"Liberty packed depth snapshot";
+  work.pipeline = pipeline;
+  work.viewport = MTLViewport{0, 0, double(destination->image.width), double(destination->image.height), 0, 1};
+  work.fragment.TextureAt(source->image,0);
+  work.fragment.TextureAt(stencil,1);
+  work.fragment.SamplerAt(fallback_sampler,0);
+  work.fragment.SamplerAt(fallback_sampler,1);
+  work.fragment.BytesAt(&constants,sizeof(constants),0);
+  work.primitive=MTLPrimitiveTypeTriangle;work.first=0;work.count=3;
+  if (!work.Submit(commands,error)) return {};
   destination->initialized = destination->packed_alias = true;
   destination->packed_source_generation = source->generation;
   destination->packed_source_serial = source->content_serial;
@@ -103,18 +103,17 @@ bool Renderer::State::Handoff(const gta4_native::DepthSurfaceHandoffCommand& han
   pass.stencilAttachment.loadAction = rebuild || !destination->initialized ? MTLLoadActionClear : MTLLoadActionLoad;
   pass.stencilAttachment.clearStencil = rebuild ? kForwardEmptySceneStencil : 0;
   pass.depthAttachment.storeAction = pass.stencilAttachment.storeAction = MTLStoreActionStore;
-  auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
-  if (!encoder) { error = "Explicit depth handoff encoder creation failed"; return false; }
-  encoder.label = rebuild ? @"Liberty scene coverage rebuild" : @"Liberty depth handoff preserving stencil";
-  [encoder setRenderPipelineState:pipeline]; [encoder setDepthStencilState:depth_state];
-  [encoder setStencilReferenceValue:kForwardCoveredSceneStencil];
-  [encoder setViewport:MTLViewport{0, 0, double(destination->image.width), double(destination->image.height), 0, 1}];
-  [encoder setFragmentTexture:source->image atIndex:0];
-  [encoder setFragmentSamplerState:fallback_sampler atIndex:0];
+  NativeRenderPass work(pass,SceneWorkKind::kResolve);
+  work.label = rebuild ? @"Liberty scene coverage rebuild" : @"Liberty depth handoff preserving stencil";
+  work.pipeline = pipeline; work.depth = depth_state;
+  work.stencil = kForwardCoveredSceneStencil;
+  work.viewport = MTLViewport{0, 0, double(destination->image.width), double(destination->image.height), 0, 1};
+  work.fragment.TextureAt(source->image,0);
+  work.fragment.SamplerAt(fallback_sampler,0);
   const std::array<uint32_t, 4> constants{uint32_t(source->info.format == xenos::TextureFormat::k_24_8_FLOAT), 0, 0, 0};
-  [encoder setFragmentBytes:constants.data() length:sizeof(constants) atIndex:0];
-  [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-  [encoder endEncoding];
+  work.fragment.BytesAt(constants.data(),sizeof(constants),0);
+  work.primitive=MTLPrimitiveTypeTriangle;work.first=0;work.count=3;
+  if (!work.Submit(commands,error)) return false;
   destination->initialized = true;
   destination->content_mask |= kContentDepth |
       (rebuild || pass.stencilAttachment.loadAction == MTLLoadActionClear ? kContentStencil : 0);

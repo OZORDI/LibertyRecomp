@@ -46,7 +46,9 @@ uint32_t Gta4NativeGraphicsSystem::QueryTemporalCapabilities() {
       fsr_upscaler_.Initialize(device->physical_device(), device->device(), resolver))
     temporal_capabilities_ |= kCapabilityFsr3Upscaling;
   if (dlss_upscaler_.Initialize(*device)) temporal_capabilities_ |= kCapabilityDlssUpscaling;
-  if (temporal_capabilities_ & (kCapabilityFsr3Upscaling | kCapabilityDlssUpscaling)) {
+  if (xess_upscaler_.Initialize(*device)) temporal_capabilities_ |= kCapabilityXessUpscaling;
+  if (temporal_capabilities_ &
+      (kCapabilityFsr3Upscaling | kCapabilityDlssUpscaling | kCapabilityXessUpscaling)) {
     temporal_capabilities_ |= kCapabilityTemporalInputs;
     if (temporal::VulkanFrameGeneration::SupportsProvider(*device, temporal::FrameGenerationProvider::kFsr))
       temporal_capabilities_ |= kCapabilityFsrFrameGeneration;
@@ -151,11 +153,15 @@ bool Gta4NativeGraphicsSystem::PrepareTemporalFrame() {
   temporal_configuration_ = config;
   temporal_metadata_ = *scene;
   temporal_provider_ = selection.provider;
-  const bool configured = temporal_provider_ == TemporalUpscalerProvider::kFsr3
-      ? fsr_upscaler_.Configure(config) : dlss_upscaler_.Configure(config);
+  const bool configured =
+      temporal_provider_ == TemporalUpscalerProvider::kFsr3 ? fsr_upscaler_.Configure(config) :
+      temporal_provider_ == TemporalUpscalerProvider::kXess ? xess_upscaler_.Configure(config) :
+                                                              dlss_upscaler_.Configure(config);
   if (!configured) {
     REXLOG_WARN("gta4-native-temporal: provider configuration failed: {}",
-        temporal_provider_ == TemporalUpscalerProvider::kFsr3 ? fsr_upscaler_.last_error() : dlss_upscaler_.status());
+        temporal_provider_ == TemporalUpscalerProvider::kFsr3 ? fsr_upscaler_.last_error() :
+        temporal_provider_ == TemporalUpscalerProvider::kXess ? xess_upscaler_.status() :
+                                                                dlss_upscaler_.status());
     // Keep the concrete display-sized composite route alive if creation fails
     // after the title has allocated reduced-resolution render targets. Encode
     // will decline and the spatial fallback supplies that route for this frame.
@@ -259,16 +265,28 @@ void Gta4NativeGraphicsSystem::ClassifyTemporalDraw(const NativeCommand& command
   for (uint32_t i = 0; i < kRenderTargetCount; ++i)
     if ((target.color_attachment_mask & (1u << i)) && IsNativeBlendControlEnabled(fixed.blend_controls[i]))
       blending = true;
-  target.temporal_motion = policy.world && fixed.depth_enable && fixed.depth_write_enable && !blending;
-  target.temporal_reactive = (policy.world || policy.effect) && !target.temporal_motion && target.color_write_mask;
+  // A depth-writing world draw is the front surface wherever it passes the
+  // depth test, blended or not: it writes its own motion and expected previous
+  // depth so depth, motion and previous depth describe one surface. Blending
+  // additionally makes its color reactive (max-blended contribution).
+  target.temporal_motion = policy.world && fixed.depth_enable && fixed.depth_write_enable;
+  target.temporal_reactive = (policy.world || policy.effect) && target.color_write_mask &&
+                             (blending || !target.temporal_motion);
   target.temporal_jitter = policy.world && camera_matches && (temporal_metadata_.flags & kTemporalJitterApplied);
   target.temporal_shader = target.temporal_motion || target.temporal_reactive || target.temporal_jitter ||
       command.temporal_composite_mode != 0;
-  const bool preserves = target.temporal_reactive && !fixed.depth_write_enable &&
-      (blending || (command.pipeline_state->pixel_shader_resource &&
-       IsFusionSkyShader(command.pipeline_state->pixel_shader_resource->hash)));
+  // Translucent and unblended no-depth-write world layers keep the vectors of
+  // the surface below them. Motion-writing draws without object history write
+  // previous depth -1 for their pixels, which VulkanScene::Prepare completes
+  // per pixel. Only scene writes whose motion nothing describes veto the frame
+  // (frame generation only; upscaling never depends on this flag).
+  // A scene-geometry draw without depth write (e.g. the sky/environment pass,
+  // rendered through the same camera in a different basis) keeps the vectors
+  // beneath it, which over clear depth are the exact environment motion.
+  const bool preserves = !fixed.depth_write_enable &&
+      (target.temporal_reactive || (flags & kTemporalSceneGeometry));
   if (policy.motion_relevant && (target.color_write_mask || fixed.depth_write_enable) &&
-      ((!target.temporal_motion && !preserves) || (target.temporal_motion && !target.temporal_jitter)))
+      !target.temporal_motion && !preserves)
     temporal_motion_complete_ = false;
 }
 
@@ -282,7 +300,16 @@ bool Gta4NativeGraphicsSystem::BindTemporalDraw(VkCommandBuffer cb, const Native
   if (target.temporal_jitter) parameters.jitter_clip = {
       2.0f * temporal_metadata_.jitter[0] / target.width,
       -2.0f * temporal_metadata_.jitter[1] / target.height};
-  parameters.reactive = target.temporal_reactive;
+  if (target.temporal_reactive) {
+    // Reactivity is the draw's displayed contribution, not a binary footprint.
+    const auto& blend_control = command.fixed_function_state.blend_controls[0];
+    const auto blend = DecodeNativeBlendControl(blend_control);
+    const auto mode = gta4_metal::temporal::ClassifyReactiveBlend(
+        IsNativeBlendControlEnabled(blend_control), blend.source_color, blend.destination_color,
+        blend.color_operation);
+    parameters.reactive = uint32_t(mode);
+    parameters.reactive_scale = gta4_metal::temporal::ReactiveScale(mode);
+  }
   NativeUploadAllocation prior_vertex = vertex, prior_shared = shared, parameters_upload{};
   if (target.temporal_motion) {
     const auto& state = *command.pipeline_state;
@@ -331,8 +358,6 @@ bool Gta4NativeGraphicsSystem::BindTemporalDraw(VkCommandBuffer cb, const Native
     NativeSharedConstants constants{};
     std::memcpy(&constants, shared.mapping, sizeof(constants));
     temporal_half_pixel_ = {constants.half_pixel_offset_x, constants.half_pixel_offset_y};
-    if (constants.modern_effects.depth_range[0] != 0.0f || constants.modern_effects.depth_range[1] != 1.0f)
-      temporal_motion_complete_ = false;
     temporal_depth_source_ = target.depth_surface;
     ++temporal_world_draws_;
   }
@@ -370,8 +395,9 @@ bool Gta4NativeGraphicsSystem::ResolveTemporalScene(VkCommandBuffer cb, const Na
       temporal_metadata_.time_ns > temporal_last_time_ns_;
   const float delta_ms = temporal_metadata_.time_ns > temporal_last_time_ns_ && temporal_last_time_ns_
       ? float(double(temporal_metadata_.time_ns - temporal_last_time_ns_) / 1000000.0) : 0.0f;
-  if (temporal_motion_complete_ && temporal_world_draws_ && temporal_depth_source_ &&
-      temporal_camera_adopted_ && delta_ms > 0.0f) {
+  // Upscaling needs a vector for every pixel, not object history for every
+  // draw: VulkanScene::Prepare completes missing vectors from depth.
+  if (temporal_world_draws_ && temporal_depth_source_ && temporal_camera_adopted_ && delta_ms > 0.0f) {
     temporal::VulkanScene::Camera camera{};
     camera.jitter = temporal_metadata_.jitter; camera.half_pixel = temporal_half_pixel_;
     camera.reversed = temporal_metadata_.flags & kTemporalDepthReversed;
@@ -379,6 +405,9 @@ bool Gta4NativeGraphicsSystem::ResolveTemporalScene(VkCommandBuffer cb, const Na
       const auto matrix = gta4_metal::temporal::BackgroundReprojection(temporal_metadata_.projection,
           temporal_metadata_.view_inverse, temporal_previous_projection_, temporal_previous_inverse_);
       if (matrix) { camera.background_reprojection = *matrix; camera.background_history = true; }
+      const auto full = gta4_metal::temporal::CameraReprojection(temporal_metadata_.projection,
+          temporal_metadata_.view_inverse, temporal_previous_projection_, temporal_previous_inverse_, false);
+      if (full) { camera.camera_reprojection = *full; camera.camera_history = true; }
     }
     const auto& depth = *temporal_depth_source_;
     const temporal::VulkanScene::DepthSource depth_source{{depth.resource.image, depth.sampled_view,
@@ -401,7 +430,9 @@ bool Gta4NativeGraphicsSystem::ResolveTemporalScene(VkCommandBuffer cb, const Na
       {
         std::lock_guard lock(temporal_provider_mutex_);
         encoded = temporal_provider_ == TemporalUpscalerProvider::kFsr3
-            ? fsr_upscaler_.Encode(cb, frame) : dlss_upscaler_.Encode(cb, frame);
+            ? fsr_upscaler_.Encode(cb, frame)
+            : temporal_provider_ == TemporalUpscalerProvider::kXess ? xess_upscaler_.Encode(cb, frame)
+                                                                    : dlss_upscaler_.Encode(cb, frame);
         if (!encoded) temporal_provider_recreate_ = true;
       }
       temporal::VulkanScene::Barrier(device, cb, color, color_layout);
@@ -543,6 +574,8 @@ bool Gta4NativeGraphicsSystem::CompleteTemporalCoverage(VkCommandBuffer cb, bool
     std::lock_guard lock(temporal_provider_mutex_);
     if (temporal_encoded_) {
       if (temporal_provider_ == TemporalUpscalerProvider::kFsr3) fsr_upscaler_.OnSubmitted();
+      else if (temporal_provider_ == TemporalUpscalerProvider::kXess)
+        xess_upscaler_.OnSubmitted(temporal_metadata_.sequence);
       else dlss_upscaler_.OnSubmitted(temporal_metadata_.sequence);
       temporal_encoded_ = false;
     }
@@ -649,10 +682,13 @@ void Gta4NativeGraphicsSystem::SubmitTemporalFrame() {
   std::lock_guard lock(temporal_provider_mutex_);
   if (temporal_encoded_) {
     if (temporal_provider_ == TemporalUpscalerProvider::kFsr3) fsr_upscaler_.OnSubmitted();
+    else if (temporal_provider_ == TemporalUpscalerProvider::kXess)
+      xess_upscaler_.OnSubmitted(temporal_metadata_.sequence);
     else dlss_upscaler_.OnSubmitted(temporal_metadata_.sequence);
   }
   if (temporal_generated_frame_.lease()) temporal_frame_generator_.OnSubmitted(temporal_metadata_.sequence);
-  temporal_history_valid_ = temporal_camera_adopted_ && temporal_motion_complete_;
+  // Vendor history continues only from a frame the upscaler actually encoded.
+  temporal_history_valid_ = temporal_camera_adopted_ && temporal_encoded_;
   temporal_last_time_ns_ = temporal_metadata_.time_ns;
   temporal_last_sequence_ = temporal_metadata_.sequence;
   temporal_last_epoch_ = temporal_metadata_.epoch;
@@ -664,6 +700,7 @@ void Gta4NativeGraphicsSystem::DiscardTemporalFrame() {
   std::lock_guard lock(temporal_provider_mutex_);
   if (temporal_encoded_) {
     if (temporal_provider_ == TemporalUpscalerProvider::kFsr3) fsr_upscaler_.OnDiscarded();
+    else if (temporal_provider_ == TemporalUpscalerProvider::kXess) xess_upscaler_.OnDiscarded();
     else dlss_upscaler_.OnDiscarded();
   }
   temporal_encoded_ = temporal_history_valid_ = false;
@@ -676,7 +713,7 @@ void Gta4NativeGraphicsSystem::DestroyTemporalResources() {
   auto* provider = static_cast<ui::vulkan::VulkanProvider*>(provider_.get());
   const auto* device = provider ? provider->vulkan_device() : nullptr;
   if (!device) return;
-  fsr_upscaler_.Shutdown(); dlss_upscaler_.Shutdown();
+  fsr_upscaler_.Shutdown(); dlss_upscaler_.Shutdown(); xess_upscaler_.Shutdown();
   temporal_frame_generator_.Shutdown();
   temporal_generated_frame_ = {}; for (auto& leases : temporal_frame_leases_) leases.clear();
   for (const auto& [key, module] : temporal_shader_modules_)

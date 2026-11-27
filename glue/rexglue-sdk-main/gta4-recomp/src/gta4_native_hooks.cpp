@@ -2,6 +2,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -22,6 +23,8 @@
 #include <vector>
 
 #include <fmt/format.h>
+#include <os/clock.h>
+#include <os/os_sync_wait_on_address.h>
 #include <xxhash.h>
 
 #include <rex/cvar.h>
@@ -36,23 +39,39 @@
 #include <rex/graphics/gta4_native/fire_escape_trace.h>
 #include <rex/graphics/gta4_native/shadow_distance_util.h>
 #include <rex/graphics/gta4_native/surface_view.h>
+#include <rex/graphics/gta4_native/postfx_resolve.h>
 #include <rex/graphics/gta4_native/title_commands.h>
 #include <rex/graphics/gta4_native/temporal_commands.h>
+#include <rex/graphics/gta4_native/scene_publication.h>
 #include "../../src/graphics/gta4_metal/temporal/projection.h"
 #include "../../src/graphics/gta4_metal/temporal/history.h"
 #include <rex/graphics/gta4_native/fusion_timecycle.h>
 #include <rex/logging.h>
+#include <rex/memory.h>
 #include <rex/runtime.h>
 #include <rex/ui/flags.h>
 #include <rex/ui/window.h>
 
 #include "gta4_init.h"
 #include "gta4_gpu_pass_context.h"
+#include "gta4_scene_identity.h"
+#include "gta4_scene_resources.h"
+#include "gta4_scene_producer.h"
+#include "../../src/graphics/gta4_native/core/geometry.h"
+#include "gta4_draw_snapshot.h"
 #include "gta4_aspect_hooks.h"
 #include "gta4_aspect_resolution.h"
 #include "gta4_help_trace.h"
 #include "gta4_font_selection_trace.h"
 #include "gta4_draw_distance_policy.h"
+
+namespace rex::graphics::gta4_native::scene {
+bool UsesSceneBackend() noexcept {
+  const auto* runtime = rex::Runtime::instance();
+  const auto* graphics = runtime ? runtime->graphics_system() : nullptr;
+  return graphics && graphics->GetTitleSceneAbi(kTitleId) == kPublicationAbi;
+}
+}  // namespace rex::graphics::gta4_native::scene
 
 REXCVAR_DECLARE(uint32_t, gta4_shadow_map_base_size);
 REXCVAR_DECLARE(double, gta4_shadow_distance_scale);
@@ -80,6 +99,7 @@ REXCVAR_DEFINE_BOOL(
 namespace {
 
 using namespace rex::graphics::gta4_native;
+using namespace gta4::native_replay;
 using GuestFunction = void (*)(PPCContext&, uint8_t*);
 
 constexpr uint32_t kOutOfMemory = 0x8007000E;
@@ -134,22 +154,6 @@ constexpr uint32_t kDrawParameterTileFlagsOffset = 48;
 constexpr uint64_t kNativeDirtyMask16 = 0x000013A0001809E8;
 constexpr uint64_t kNativeDirtyMask24 = 0x0040000880000000;
 constexpr uint64_t kNativeDirtyMask32 = 0x0000000800080000;
-constexpr uint32_t kReplayFetchStateOffset = 0x480;
-// All 26 Xenos texture-fetch slots are six dwords each. Cached draw replay
-// must restore the same stage span consumed by the native renderer.
-constexpr uint32_t kReplayFetchStateSize = 0x270;
-constexpr uint32_t kReplayShaderConstantsOffset = 0x780;
-constexpr uint32_t kReplayShaderConstantsSize = 0x1E00;
-// c8-c11, derived from kReplayShaderConstantsOffset + register * 16.
-constexpr uint32_t kReplayVertexTransformConstantsOffset = 0x800;
-constexpr uint32_t kReplayVertexTransformConstantsSize = 0x40;
-// Offsets within CapturedDrawSnapshot::shader_constants. Calculated by
-// /tmp/calc_cached_snapshot_offsets.py rather than by hand.
-constexpr uint32_t kReplayVertexTransformSnapshotOffset = 0x80;
-constexpr uint32_t kReplayVertexBooleansOffset = 0x2780;
-constexpr uint32_t kReplayPixelBooleansOffset = 0x2790;
-constexpr uint32_t kReplayFixedStateOffset = 0x28A0;
-constexpr uint32_t kReplayFixedStateSize = 0x8FC;
 constexpr uint32_t kDeferredWidthGlobal = 0x83016B1C;
 constexpr uint32_t kDeferredHeightGlobal = 0x83016B20;
 constexpr uint32_t kDeferredOutputsGlobal = 0x83016B24;
@@ -263,6 +267,7 @@ constexpr uint32_t kDeferredPhaseMarkerLimit = 128;
 constexpr uint32_t kExteriorReflectionProjectionReturnAddress = 0x82522644;
 
 struct PendingDrawPrimitiveUp {
+  bool rage_inline = false;
   uint32_t device = 0;
   uint32_t primitive_type = 0;
   uint32_t vertex_count = 0;
@@ -420,15 +425,6 @@ class ScopedVectorFontBinding final {
   uint32_t previous_outer_stage_;
 };
 
-struct CapturedDrawSnapshot {
-  std::array<uint8_t, kReplayFetchStateSize> fetch_state{};
-  std::array<uint8_t, kReplayShaderConstantsSize> shader_constants{};
-  std::array<uint8_t, sizeof(uint32_t)> vertex_booleans{};
-  std::array<uint8_t, sizeof(uint32_t)> pixel_booleans{};
-  std::array<uint8_t, kReplayFixedStateSize> fixed_state{};
-  bool valid = false;
-};
-
 struct CapturedNativeCommand {
   std::shared_ptr<FireTraceContext> fire_capture;
   CommandType type = CommandType::kPresent;
@@ -436,6 +432,7 @@ struct CapturedNativeCommand {
   std::vector<uint8_t> bytes;
   std::vector<uint8_t> payload;
   CapturedDrawSnapshot draw_snapshot;
+  std::shared_ptr<const gta4::scene_producer::CompiledPrimitive> compiled;
   std::shared_ptr<PhoneTraceContext> phone_capture;
   bool draw_diagnostic_valid = false;
   uint32_t capture_frame = 0;
@@ -503,129 +500,8 @@ NativeShaderBindingDiagnosticState CaptureNativeShaderBindings(uint32_t device) 
 }
 
 void CaptureDrawState(uint8_t* base, uint32_t device, CapturedDrawSnapshot& snapshot) {
-  if (!base || !device) {
-    return;
-  }
-
-  std::memcpy(snapshot.fetch_state.data(), GuestPointer(base, device + kReplayFetchStateOffset),
-              snapshot.fetch_state.size());
-  std::memcpy(snapshot.shader_constants.data(),
-              GuestPointer(base, device + kReplayShaderConstantsOffset),
-              snapshot.shader_constants.size());
-  std::memcpy(snapshot.vertex_booleans.data(),
-              GuestPointer(base, device + kReplayVertexBooleansOffset),
-              snapshot.vertex_booleans.size());
-  std::memcpy(snapshot.pixel_booleans.data(),
-              GuestPointer(base, device + kReplayPixelBooleansOffset),
-              snapshot.pixel_booleans.size());
-  std::memcpy(snapshot.fixed_state.data(), GuestPointer(base, device + kReplayFixedStateOffset),
-              snapshot.fixed_state.size());
-  snapshot.valid = true;
+  if (base && device) CaptureDrawSnapshot(GuestPointer(base, device), snapshot);
 }
-
-class ScopedReplayDrawState {
- public:
-  ScopedReplayDrawState(uint8_t* base, uint32_t device, const CapturedDrawSnapshot& snapshot)
-      : base_(base), device_(device), active_(base && device && snapshot.valid) {
-    if (!active_) {
-      return;
-    }
-
-    std::memcpy(backup_.fetch_state.data(), GuestPointer(base_, device_ + kReplayFetchStateOffset),
-                backup_.fetch_state.size());
-    std::memcpy(backup_.shader_constants.data(),
-                GuestPointer(base_, device_ + kReplayShaderConstantsOffset),
-                backup_.shader_constants.size());
-    std::memcpy(backup_.vertex_booleans.data(),
-                GuestPointer(base_, device_ + kReplayVertexBooleansOffset),
-                backup_.vertex_booleans.size());
-    std::memcpy(backup_.pixel_booleans.data(),
-                GuestPointer(base_, device_ + kReplayPixelBooleansOffset),
-                backup_.pixel_booleans.size());
-    std::memcpy(backup_.fixed_state.data(), GuestPointer(base_, device_ + kReplayFixedStateOffset),
-                backup_.fixed_state.size());
-
-    std::memcpy(GuestPointer(base_, device_ + kReplayFetchStateOffset), snapshot.fetch_state.data(),
-                snapshot.fetch_state.size());
-    std::memcpy(GuestPointer(base_, device_ + kReplayShaderConstantsOffset),
-                snapshot.shader_constants.data(), snapshot.shader_constants.size());
-    std::memcpy(GuestPointer(base_, device_ + kReplayVertexBooleansOffset),
-                snapshot.vertex_booleans.data(), snapshot.vertex_booleans.size());
-    std::memcpy(GuestPointer(base_, device_ + kReplayPixelBooleansOffset),
-                snapshot.pixel_booleans.data(), snapshot.pixel_booleans.size());
-    std::memcpy(GuestPointer(base_, device_ + kReplayFixedStateOffset), snapshot.fixed_state.data(),
-                snapshot.fixed_state.size());
-  }
-
-  ~ScopedReplayDrawState() {
-    if (!active_) {
-      return;
-    }
-
-    // Replay publishes the temporary constants to the renderer. Restoring the
-    // CPU bytes alone leaves its delta state at the replay value. Mark exactly
-    // the restored float groups and booleans for the next ordinary submission.
-    // These are the same MSB-first, four-register groups as NativeConstantDirtyLayout.
-    constexpr size_t kVertexBytes = 0x1000;
-    constexpr size_t kPixelBytes = 0xE00;
-    constexpr size_t kGroupBytes = 64;
-    static_assert(kReplayShaderConstantsSize == kVertexBytes + kPixelBytes);
-    std::array<uint64_t, 5> restored_dirty{};
-    const uint8_t* applied = GuestPointer(base_, device_ + kReplayShaderConstantsOffset);
-    const auto changed_groups = [&](size_t start, size_t size) {
-      const uint8_t* before = applied + start;
-      const uint8_t* after = backup_.shader_constants.data() + start;
-      uint64_t mask = 0;
-      if (std::memcmp(before, after, size) != 0) {
-        for (size_t offset = 0; offset < size; offset += kGroupBytes) {
-          if (std::memcmp(before + offset, after + offset, kGroupBytes) != 0) {
-            mask |= (uint64_t{1} << 63) >> (offset / kGroupBytes);
-          }
-        }
-      }
-      return mask;
-    };
-    restored_dirty[0] = changed_groups(0, kVertexBytes);
-    restored_dirty[1] = changed_groups(kVertexBytes, kPixelBytes);
-    if (std::memcmp(GuestPointer(base_, device_ + kReplayVertexBooleansOffset),
-                    backup_.vertex_booleans.data(), backup_.vertex_booleans.size()) != 0 ||
-        std::memcmp(GuestPointer(base_, device_ + kReplayPixelBooleansOffset),
-                    backup_.pixel_booleans.data(), backup_.pixel_booleans.size()) != 0) {
-      restored_dirty[4] = uint64_t{1} << 56;
-    }
-
-    std::memcpy(GuestPointer(base_, device_ + kReplayFetchStateOffset), backup_.fetch_state.data(),
-                backup_.fetch_state.size());
-    std::memcpy(GuestPointer(base_, device_ + kReplayShaderConstantsOffset),
-                backup_.shader_constants.data(), backup_.shader_constants.size());
-    std::memcpy(GuestPointer(base_, device_ + kReplayVertexBooleansOffset),
-                backup_.vertex_booleans.data(), backup_.vertex_booleans.size());
-    std::memcpy(GuestPointer(base_, device_ + kReplayPixelBooleansOffset),
-                backup_.pixel_booleans.data(), backup_.pixel_booleans.size());
-    std::memcpy(GuestPointer(base_, device_ + kReplayFixedStateOffset), backup_.fixed_state.data(),
-                backup_.fixed_state.size());
-
-    // Keep pre-existing dirty work. The packed guest words are big-endian;
-    // memcpy avoids adding alignment assumptions to the restoration scope.
-    for (size_t word = 0; word < restored_dirty.size(); ++word) {
-      if (!restored_dirty[word]) continue;
-      uint8_t* destination = GuestPointer(base_, device_ + uint32_t(word * sizeof(uint64_t)));
-      uint64_t guest_word;
-      std::memcpy(&guest_word, destination, sizeof(guest_word));
-      guest_word |= __builtin_bswap64(restored_dirty[word]);
-      std::memcpy(destination, &guest_word, sizeof(guest_word));
-    }
-  }
-
-  ScopedReplayDrawState(const ScopedReplayDrawState&) = delete;
-  ScopedReplayDrawState& operator=(const ScopedReplayDrawState&) = delete;
-
- private:
-  uint8_t* base_ = nullptr;
-  uint32_t device_ = 0;
-  bool active_ = false;
-  CapturedDrawSnapshot backup_;
-};
 
 uint8_t LoadU8(uint8_t* base, uint32_t address) {
   return *reinterpret_cast<volatile uint8_t*>(GuestPointer(base, address));
@@ -2641,10 +2517,11 @@ bool QueryNativeDeviceCapabilities(DeviceCapabilitiesResult& result) {
 bool QueryNativeTemporalUpscaler(uint32_t output_width, uint32_t output_height,
                                 uint64_t sequence, TemporalUpscalerResult& result) {
   const auto requested = rex::cvar::GetFlagByName("gta4_native_upscaler");
-  if (requested != "fsr3" && requested != "dlss") return false;
+  if (requested != "fsr3" && requested != "dlss" && requested != "xess") return false;
   QueryTemporalUpscalerCommand command;
   command.provider = requested == "fsr3" ? TemporalUpscalerProvider::kFsr3
-                                        : TemporalUpscalerProvider::kDlss;
+                   : requested == "xess" ? TemporalUpscalerProvider::kXess
+                                         : TemporalUpscalerProvider::kDlss;
   const auto quality = rex::cvar::GetFlagByName("gta4_temporal_upscaler_quality");
   if (quality == "native") command.quality = TemporalUpscalerQuality::kNative;
   else if (quality == "quality") command.quality = TemporalUpscalerQuality::kQuality;
@@ -2858,7 +2735,7 @@ NativeResolutionOverride GetNativeResolutionOverride(uint32_t requested_width,
   result.width = upscaling.width; result.height = upscaling.height;
   result.fsr1_active = fsr1_requested&&upscaling.active();
   const auto selected_upscaler = REXCVAR_GET(gta4_native_upscaler);
-  if (selected_upscaler == "fsr3" || selected_upscaler == "dlss") {
+  if (selected_upscaler == "fsr3" || selected_upscaler == "dlss" || selected_upscaler == "xess") {
     TemporalUpscalerResult temporal;
     const bool ready = !ssaa_active &&
         QueryNativeTemporalUpscaler(result.display_width, result.display_height, 0, temporal) &&
@@ -3269,6 +3146,29 @@ bool CaptureNativeCommand(const Command& command) {
                 std::is_same_v<Command, DrawPrimitiveUpCommand> ||
                 std::is_same_v<Command, DrawIndexedPrimitiveCommand>) {
     CaptureDrawState(g_active_native_capture.base, command.device, captured.draw_snapshot);
+    if (scene::UsesSceneBackend() && captured.draw_snapshot.valid) {
+      auto compiled = std::make_shared<gta4::scene_producer::CompiledPrimitive>();
+      compiled->raster = gta4::scene_producer::CurrentRaster(command.device);
+      auto& primitive = compiled->primitive;
+      captured.compiled = std::move(compiled);
+      primitive.topology = command.primitive_type;
+      if constexpr (std::is_same_v<Command, DrawIndexedPrimitiveCommand>) {
+        primitive.source = scene::PrimitiveInput::Source::kIndexed;
+        primitive.first = command.start_index;
+        primitive.count = command.index_count;
+        primitive.base_vertex = command.base_vertex;
+        primitive.restart = command.primitive_restart_enabled;
+        primitive.restart_index = command.primitive_restart_index;
+      } else {
+        primitive.count = command.vertex_count;
+        if constexpr (std::is_same_v<Command, DrawPrimitiveUpCommand>) {
+          primitive.source = scene::PrimitiveInput::Source::kInline;
+          primitive.inline_stride = command.stride;
+        } else {
+          primitive.first = command.start_vertex;
+        }
+      }
+    }
   }
 
   if constexpr (std::is_same_v<Command, DrawIndexedPrimitiveCommand>) {
@@ -3521,6 +3421,12 @@ void SubmitEnvironmentalData(uint8_t* base, uint32_t device, uint32_t postfx) {
   }
 }
 
+#include "gta4_scene_hooks.inc"
+#include "gta4_scene_level1.inc"
+#include "gta4_scene_models.inc"
+#include "gta4_scene_materials.inc"
+#include "gta4_scene_material_bindings.inc"
+#include "gta4_scene_geometry.inc"
 #include "gta4_temporal_hooks.inc"
 
 bool ShouldLogNativeHookCall(uint64_t call_count) {
@@ -3895,11 +3801,33 @@ bool SubmitCapturedNativeCommand(PPCContext& ctx, uint8_t* base, uint32_t device
                                  uint32_t command_list, uint32_t replay_mask,
                                  uint32_t replay_command_ordinal,
                                  const CapturedNativeCommand& captured) {
+  scene_host::Scope scene_scope(scene_host::Scope::Kind::kReplay, ctx, base);
+  if (rex::graphics::gta4_native::scene::UsesSceneBackend()) {
+    auto& scene = rex::graphics::gta4_native::scene::current;
+    scene.command_list = command_list; scene.replay_ordinal = replay_command_ordinal;
+  }
+  const gta4::scene_producer::ReplayGeometryScope replay_geometry(device, captured.draw_snapshot);
   auto* graphics = GetNativeGraphicsSystem();
   if (!graphics || captured.bytes.empty()) {
     return false;
   }
 
+  // Selector and flattening are resolved by the list iterator. Execute its
+  // native primitive at this light/view occurrence. Inline bytes already
+  // belong to the list, so no temporary guest allocation is necessary.
+  if (captured.compiled && scene::UsesSceneBackend() && !PhoneCaptureActive() &&
+      !TvDetailActive() && !g_fire_context.occurrence && !captured.fire_capture &&
+      !captured.draw_diagnostic_valid) {
+    auto primitive = captured.compiled->primitive;
+    if (primitive.source == scene::PrimitiveInput::Source::kInline)
+      primitive.inline_vertices = captured.payload;
+    const auto vertex = std::span(captured.draw_snapshot.shader_constants).first(0x1000);
+    temporal_host::Draw(base, device, vertex);
+    const bool accepted = gta4::scene_producer::DrawCompiled(base, device, *captured.compiled,
+                                                            primitive, GetNativeLightingContext());
+    MarkReplayConstantChanges(GuestPointer(base, device), captured.draw_snapshot);
+    return accepted;
+  }
   std::vector<uint8_t> bytes = captured.bytes;
   PatchCommandDevice(bytes, device);
   // Selector-filtered cached lists do not preserve a trustworthy predecessor
@@ -4027,7 +3955,7 @@ bool SubmitCapturedNativeCommand(PPCContext& ctx, uint8_t* base, uint32_t device
       (g_fire_context.occurrence || captured.fire_capture);
   const auto fire_live = trace_fire_replay ? CaptureFireReplayState(base, device) : FireReplayState{};
   {
-    ScopedReplayDrawState replay_state(base, device, captured.draw_snapshot);
+    ScopedReplayDrawState replay_state(GuestPointer(base, device), captured.draw_snapshot);
     const auto fire_applied = trace_fire_replay ? CaptureFireReplayState(base, device) : FireReplayState{};
     if (trace_gbuffer_replay) {
       const auto [constants_hash, transform_hash] = capture_live_hashes();
@@ -4277,21 +4205,37 @@ void ApplyNativeShaderState(PPCContext& ctx, uint8_t* base, GuestFunction implem
   // The generated shader setters combine CPU-visible shader state expansion with an
   // eight-byte PM4 resource-retirement packet. Native mode retains the former, while
   // making the packet predicate false for this synchronous call.
+  const auto shader = ctx.r4.u32;
+  // VS and PS embed their patch header at different offsets. The first
+  // block controls constant dirty bits; only a nonempty data block writes
+  // register defaults relative to the fetch table.
+  bool patches = false;
+  if (scene::UsesSceneBackend() && shader) {
+    const uint32_t header = shader + (implementation == __imp__sub_82A42760 ? 872u : 40u);
+    const auto offset = header ? LoadU32(base, header + 20) : 0u;
+    patches = offset && LoadU32(base, header + offset + 16);
+  }
   StoreU32(base, device + kPendingResourceMaskOffset, 0);
   implementation(ctx, base);
+  if (patches) gta4::scene_producer::ShaderDefaultsChanged(base, device);
   StoreU32(base, device + kPendingResourceMaskOffset, pending_resource_mask);
 }
 
 extern "C" void sub_82A42168(PPCContext& ctx, uint8_t* base) {
-  if (!IsNativeMode() || !rex::diagnostics::IsEnabled(rex::diagnostics::Category::kNativeTrace)) {
-    __imp__sub_82A42168(ctx, base);
-    return;
-  }
-
   const uint32_t device = ctx.r3.u32;
   const uint32_t first_register = ctx.r4.u32;
   const uint32_t source = ctx.r5.u32;
   const uint32_t register_count = ctx.r6.u32;
+  const auto write = [&] {
+    __imp__sub_82A42168(ctx, base);
+    if (scene::UsesSceneBackend())
+      gta4::scene_producer::FloatRegistersChanged(base, device, false, first_register, register_count);
+  };
+  if (!IsNativeMode() || !rex::diagnostics::IsEnabled(rex::diagnostics::Category::kNativeTrace)) {
+    write();
+    return;
+  }
+
   const uint32_t caller = uint32_t(ctx.lr);
   const uint64_t register_end = uint64_t(first_register) + uint64_t(register_count);
   const bool touches_gbuffer_transform = register_count && first_register < 12 && register_end > 8;
@@ -4304,7 +4248,7 @@ extern "C" void sub_82A42168(PPCContext& ctx, uint8_t* base) {
     }
   }
 
-  __imp__sub_82A42168(ctx, base);
+  write();
 
   if (!touches_gbuffer_transform) {
     return;
@@ -4448,7 +4392,22 @@ void TraceKnownOffscreenTransformTransition(std::string_view point, PPCContext& 
   LogKnownOffscreenTransformTransition(point, base, device, caller, object, args, before, after);
 }
 
+// A procedural emitter can inherit the actual selected RAGE material outside
+// a deferred list. Both title globals must still identify that application.
+struct AppliedRageMaterial {
+  scene::MaterialDispatch dispatch;
+  uint32_t technique = 0, pass = 0;
+};
+static thread_local AppliedRageMaterial applied_rage_material;
+static const scene::MaterialDispatch* InheritedMaterial(uint8_t* base) {
+  const auto& applied = applied_rage_material;
+  return applied.pass && applied.technique && LoadU32(base, scene_materials::kActivePass) == applied.pass &&
+      LoadU32(base, scene_materials::kActiveTechnique) == applied.technique ? &applied.dispatch : nullptr;
+}
+
 extern "C" void sub_828C6568(PPCContext& ctx, uint8_t* base) {
+  applied_rage_material = {};
+  scene_host::Select(ctx.r3.u32, ctx.r4.u32, ctx.r6.u32);
   if (PhoneCaptureActive()) {
     g_phone_context.material = ctx.r3.u32;
     PhoneTraceLog("material-select", fmt::format("run={} occurrence={} material={:08X} selector={} explicit={} caller={:08X}",
@@ -4469,6 +4428,9 @@ extern "C" void sub_828C6568(PPCContext& ctx, uint8_t* base) {
 }
 
 extern "C" void sub_828C64C8(PPCContext& ctx, uint8_t* base) {
+  const uint32_t effect_owner = ctx.r3.u32, selected_pass = ctx.r4.u32;
+  applied_rage_material = {};
+  scene_host::Pass(ctx.r3.u32, ctx.r4.u32);
   if (PhoneCaptureActive()) {
     g_phone_context.material = ctx.r3.u32;
     g_phone_context.mode = ctx.r4.u32;
@@ -4492,30 +4454,50 @@ extern "C" void sub_828C64C8(PPCContext& ctx, uint8_t* base) {
     TraceNativeDeferredSelectorPass(base, uint32_t(ctx.lr));
   }
   __imp__sub_828C64C8(ctx, base);
+  if (scene::UsesSceneBackend()) {
+    auto& applied = applied_rage_material;
+    applied.technique = LoadU32(base, scene_materials::kActiveTechnique);
+    applied.pass = LoadU32(base, scene_materials::kActivePass);
+    applied.dispatch = {effect_owner, 0, applied.technique, selected_pass, scene::PassSource::kProcedure};
+  }
+}
+
+extern "C" void sub_828C6500(PPCContext& ctx, uint8_t* base) {
+  applied_rage_material = {};
+  __imp__sub_828C6500(ctx, base);
+}
+extern "C" void sub_828C60A0(PPCContext& ctx, uint8_t* base) {
+  applied_rage_material = {};
+  __imp__sub_828C60A0(ctx, base);
 }
 
 extern "C" void sub_828C6620(PPCContext& ctx, uint8_t* base) {
   ScopedFireMaterial fire_scope(ctx, base);
   TraceKnownOffscreenTransformTransition("offscreen-transition-material-list-render", ctx, base,
-                                         __imp__sub_828C6620);
+                                         scene_materials::Rigid);
+}
+extern "C" void sub_828C66E8(PPCContext& ctx, uint8_t* base) {
+  scene_materials::Posed(ctx,base);
 }
 
 extern "C" void sub_828C4338(PPCContext& ctx, uint8_t* base) {
+  scene_host::Scope scene_scope(scene_host::Scope::Kind::kModel, ctx, base);
   // The executed model, not its outer model-list, distinguishes rigid submodels
   // that share a vertex stream. r5 is a material bucket in this entry point.
   temporal_host::Scope temporal_scope(temporal_host::instance.matrix, ctx.r3.u32,
                                       temporal_host::instance.pose);
   FireModelEntry(ctx, base);
   TraceKnownOffscreenTransformTransition("offscreen-transition-model-materials", ctx, base,
-                                         __imp__sub_828C4338);
+                                         scene_models::RigidModel);
 }
 
 extern "C" void sub_828C4578(PPCContext& ctx, uint8_t* base) {
+  scene_host::Scope scene_scope(scene_host::Scope::Kind::kPosedModel, ctx, base);
   // Skinned submodels retain the owning transform/skeleton from D4268 while
   // capturing the model actually being executed in this nested call.
   temporal_host::Scope temporal_scope(temporal_host::instance.matrix, ctx.r3.u32,
                                       temporal_host::instance.pose);
-  __imp__sub_828C4578(ctx, base);
+  scene_models::PosedModel(ctx, base);
 }
 
 extern "C" void sub_821BE8A0(PPCContext& ctx, uint8_t* base) {
@@ -4524,19 +4506,22 @@ extern "C" void sub_821BE8A0(PPCContext& ctx, uint8_t* base) {
 }
 
 extern "C" void sub_828D41A8(PPCContext& ctx, uint8_t* base) {
+  scene_host::Scope scene_scope(scene_host::Scope::Kind::kRigidDrawable, ctx, base);
   // This rigid-model entry passes r6 through as the material bucket, not a pose.
   temporal_host::Scope temporal_scope(ctx.r5.u32, ctx.r3.u32, 0);
   TraceKnownOffscreenTransformTransition("offscreen-transition-model-list-caller", ctx, base,
-                                         __imp__sub_828D41A8);
+                                         scene_models::RigidDrawable);
 }
 
 extern "C" void sub_828D4268(PPCContext& ctx, uint8_t* base) {
+  scene_host::Scope scene_scope(scene_host::Scope::Kind::kPosedDrawable, ctx, base);
   temporal_host::Scope temporal_scope(ctx.r5.u32?ctx.r5.u32:ctx.r6.u32,ctx.r3.u32,ctx.r6.u32);
   TraceKnownOffscreenTransformTransition("offscreen-transition-model-transform-caller", ctx, base,
-                                         __imp__sub_828D4268);
+                                         scene_models::PosedDrawable);
 }
 
 extern "C" void sub_828BD250(PPCContext& ctx, uint8_t* base) {
+  scene_host::World(base, ctx.r4.u32);
   if (!IsNativeMode() || !rex::diagnostics::IsEnabled(rex::diagnostics::Category::kNativeTrace)) {
     __imp__sub_828BD250(ctx, base);
     return;
@@ -4579,30 +4564,119 @@ extern "C" void sub_828BD250(PPCContext& ctx, uint8_t* base) {
                                        state, args, before, after);
 }
 
+extern "C" void sub_828CC298(PPCContext& ctx, uint8_t* base) {
+  if (!scene::UsesSceneBackend()) { __imp__sub_828CC298(ctx, base); return; }
+  // This entry inherits its active pass material. Open a drawable occurrence
+  // before the root transform is installed, including for shadow submissions.
+  scene::Scope scope(scene::current);
+  auto& source = scene::current;
+  source.instance_occurrence = scene_host::next_instance_occurrence.fetch_add(1, std::memory_order_relaxed);
+  source.drawable = ctx.r3.u32;
+  source.material_owner = LoadU32(base, ctx.r3.u32 + 8);
+  source.lod = ctx.r6.u32;
+  source.bucket = ctx.r8.u32;
+  source.model = source.geometry = 0;
+  scene_host::DrawableScope drawable(base, source);
+  gta4::scene_producer::FilteredMaterialScope inherited;
+  scene_models::FilteredDrawableBody(ctx, base);
+}
+
+extern "C" void sub_821BB6D8(PPCContext& ctx, uint8_t* base) {
+  if (scene::UsesSceneBackend()) {
+    // Level 1 admission (gta4_scene_level1.inc) is read-only; refused
+    // commands run exactly the existing host walk below.
+    const level1::EntityScope level1_entity(base, ctx.r3.u32);
+    scene_models::DrawEntityBody(ctx, base);
+  } else __imp__sub_821BB6D8(ctx, base);
+}
+
+// A rigid material pass dispatches one selected model geometry. Resolve its
+// actual virtual before publishing the pass. Custom geometry can change state
+// and therefore publishes at its own executed geometry boundary.
+extern "C" void sub_828C42F0(PPCContext& ctx, uint8_t* base) {
+  if (!scene::UsesSceneBackend()) { __imp__sub_828C42F0(ctx, base); return; }
+  const uint32_t list = LoadU32(base, ctx.r3.u32 + 4);
+  ctx.r10.u64 = uint32_t(ctx.r4.u32 * sizeof(uint32_t));
+  ctx.r3.u64 = LoadU32(base, list + ctx.r10.u32);
+  ctx.r11.u64 = LoadU32(base, LoadU32(base, ctx.r3.u32) + 8);
+  ctx.ctr.u64 = ctx.r11.u64;
+  if (ctx.ctr.u32 == 0x828E7000 && !g_active_native_capture.active &&
+      !PhoneCaptureActive() && !TvDetailActive()) {
+    gta4::scene_producer::GeometryPassScope pass(base, LoadU32(base, kDeferredDeviceGlobal), ctx.r3.u32,
+        gta4::scene_producer::GeometryDispatch::kRigidMaterial, ctx.lr == 0x828C669C, ctx.lr == 0x828CC500);
+    sub_828E7000(ctx, base);
+  } else {
+    gta4::scene_producer::FilteredMaterialScope::Invalidate();
+    REX_CALL_INDIRECT_FUNC(ctx.ctr.u32);
+    gta4::scene_producer::FilteredMaterialScope::Invalidate();
+  }
+}
+
+extern "C" void sub_828C4310(PPCContext& ctx, uint8_t* base) {
+  if (!scene::UsesSceneBackend()) { __imp__sub_828C4310(ctx, base); return; }
+  ctx.r10.u64 = LoadU32(base, ctx.r3.u32 + 4);
+  ctx.r11.u64 = uint32_t(ctx.r4.u32 * sizeof(uint32_t));
+  ctx.r4.u64 = ctx.r5.u64;
+  ctx.r3.u64 = LoadU32(base, ctx.r10.u32 + ctx.r11.u32);
+  ctx.r11.u64 = LoadU32(base, LoadU32(base, ctx.r3.u32) + 12);
+  ctx.ctr.u64 = ctx.r11.u64;
+  if (ctx.ctr.u32 == 0x828E57B0 && LoadU32(base, LoadU32(base, ctx.r3.u32) + 8) == 0x828E7000 &&
+      !g_active_native_capture.active && !PhoneCaptureActive() && !TvDetailActive()) {
+    gta4::scene_producer::GeometryPassScope pass(base, LoadU32(base, kDeferredDeviceGlobal), ctx.r3.u32,
+        gta4::scene_producer::GeometryDispatch::kPosedMaterial, ctx.lr == 0x828C676C, ctx.lr == 0x828CC404);
+    sub_828E57B0(ctx, base);
+  } else {
+    gta4::scene_producer::FilteredMaterialScope::Invalidate();
+    REX_CALL_INDIRECT_FUNC(ctx.ctr.u32);
+    gta4::scene_producer::FilteredMaterialScope::Invalidate();
+  }
+}
+
 extern "C" void sub_828E7000(PPCContext& ctx, uint8_t* base) {
+  scene_host::Scope scene_scope(scene_host::Scope::Kind::kGeometry, ctx, base);
+  // The posed model route can emit rigid bone attachments. A live remap scope
+  // distinguishes the skin geometry virtual call from its rigid sibling; the
+  // latter already installed its copied bone/world transform through BD250.
+  if (rex::graphics::gta4_native::scene::UsesSceneBackend() &&
+      rex::graphics::gta4_native::scene::current.kind == rex::graphics::gta4_native::scene::GeometryKind::kPosed &&
+      !gta4::scene_resources::current_palette)
+    rex::graphics::gta4_native::scene::current.kind = rex::graphics::gta4_native::scene::GeometryKind::kRigid;
   LogKnownOffscreenTransformBoundary("offscreen-boundary-render-entry", ctx, base, ctx.r3.u32);
-  __imp__sub_828E7000(ctx, base);
+  if (scene::UsesSceneBackend()) {
+    if (g_active_native_capture.active || PhoneCaptureActive() || TvDetailActive()) {
+      scene_geometry::GeometryBody(ctx, base);
+      return;
+    }
+    // A posed virtual has now published its palette. The remaining RAGE
+    // geometry body binds streams and indices without changing the material.
+    gta4::scene_producer::GeometryPassScope pass(base, LoadU32(base, kDeferredDeviceGlobal), ctx.r3.u32);
+    scene_geometry::GeometryBody(ctx, base);
+  } else __imp__sub_828E7000(ctx, base);
 }
 
 extern "C" void sub_828BFC00(PPCContext& ctx, uint8_t* base) {
   LogKnownOffscreenTransformBoundary("offscreen-boundary-indexed-entry", ctx, base, ctx.r3.u32);
-  __imp__sub_828BFC00(ctx, base);
+  if (scene::UsesSceneBackend()) scene_geometry::IndexedBody(ctx, base);
+  else __imp__sub_828BFC00(ctx, base);
 }
 
 extern "C" void sub_828C8DB0(PPCContext& ctx, uint8_t* base) {
   LogKnownOffscreenTransformBoundary("offscreen-boundary-material-vertex", ctx, base, ctx.r3.u32);
-  __imp__sub_828C8DB0(ctx, base);
+  scene_materials::BindVertex(ctx, base);
 }
 
 extern "C" void sub_828C8E80(PPCContext& ctx, uint8_t* base) {
   LogKnownOffscreenTransformBoundary("offscreen-boundary-material-pixel", ctx, base, ctx.r3.u32);
-  __imp__sub_828C8E80(ctx, base);
+  scene_materials::BindPixel(ctx, base);
 }
 
 extern "C" void sub_828C8F38(PPCContext& ctx, uint8_t* base) {
+  const uint32_t applied_pass = ctx.r3.u32;
   FireMaterialPass(ctx, base, false);
   LogKnownOffscreenTransformBoundary("offscreen-boundary-material-apply", ctx, base, ctx.r3.u32);
-  __imp__sub_828C8F38(ctx, base);
+  scene_materials::ApplyPass(ctx, base);
+  if (scene::UsesSceneBackend())
+    gta4::scene_producer::MaterialApplied(base, LoadU32(base, kDeferredDeviceGlobal), applied_pass);
   FireMaterialPass(ctx, base, true);
 }
 
@@ -4628,6 +4702,10 @@ SurfaceDescriptor CaptureSurfaceDescriptor(uint8_t* base, uint32_t surface) {
   descriptor.sample_type = DecodeSurfaceSampleType(descriptor.base);
   return descriptor;
 }
+
+#include "gta4_scene_postfx.inc"
+
+
 
 uint32_t EncodeNativeFetchAddress(uint32_t address) {
   const uint32_t page = std::rotl(address, 12) & 0xFFF;
@@ -5135,6 +5213,7 @@ extern "C" void sub_82A416B8(PPCContext& ctx, uint8_t* base) {
   }
   DeviceCommand command{{sizeof(DeviceCommand), CommandType::kDeviceCreated}, device, mode};
   SubmitNativeCommand(command);
+  if (scene::UsesSceneBackend()) gta4::scene_producer::InitializeResourceBindings(base, device);
   ctx.r3.u32 = 0;
 }
 
@@ -5144,6 +5223,7 @@ extern "C" void sub_82A4F7E0(PPCContext& ctx, uint8_t* base) {
     return;
   }
   ApplyDeviceCpuPrefix(base, ctx.r3.u32);
+  if (scene::UsesSceneBackend()) gta4::scene_producer::ShaderDefaultsChanged(base, ctx.r3.u32);
 }
 
 extern "C" void sub_82A3BAA8(PPCContext& ctx, uint8_t* base) {
@@ -5236,6 +5316,8 @@ extern "C" void sub_82A3B540(PPCContext& ctx, uint8_t* base) {
   packed_bottom_right = (packed_bottom_right & 0xFFFF8000) | (uint32_t(clipped_right) & 0x00007FFF);
   StoreU32(base, device + 10436, packed_top_left);
   StoreU32(base, device + 10440, packed_bottom_right);
+  if (scene::UsesSceneBackend())
+    gta4::scene_producer::RasterChanged(base, device, gta4::scene_producer::RasterGroup::kScissor);
 }
 
 extern "C" void sub_82A3BF50(PPCContext& ctx, uint8_t* base) {
@@ -5247,6 +5329,10 @@ extern "C" void sub_82A3BF50(PPCContext& ctx, uint8_t* base) {
   const uint32_t index = ctx.r4.u32;
   const uint32_t surface = ctx.r5.u32;
   __imp__sub_82A3BF50(ctx, base);
+  if (scene::UsesSceneBackend() && index < kRenderTargetCount) {
+    gta4::scene_producer::RecordColorHandle(device, index, LoadU32(base, device + (kRenderTargetBase + index) * sizeof(uint32_t)));
+    gta4::scene_producer::RasterChanged(base, device, gta4::scene_producer::RasterGroup::kColor);
+  }
   SetRenderTargetCommand command{};
   command.device = device;
   command.index = index;
@@ -5255,6 +5341,7 @@ extern "C" void sub_82A3BF50(PPCContext& ctx, uint8_t* base) {
 }
 
 extern "C" void sub_828DA250(PPCContext& ctx, uint8_t* base) {
+  scene_postfx::Bind(base,ctx.r3.u32,ctx.r4.u32,ctx.r5.u32,uint32_t(ctx.lr));
   if (!IsNativeMode()) {
     __imp__sub_828DA250(ctx, base);
     return;
@@ -5302,12 +5389,111 @@ extern "C" void sub_82A3C2B8(PPCContext& ctx, uint8_t* base) {
   const uint32_t device = ctx.r3.u32;
   const uint32_t surface = ctx.r4.u32;
   __imp__sub_82A3C2B8(ctx, base);
+  if (scene::UsesSceneBackend()) {
+    gta4::scene_producer::RecordDepthHandle(device, LoadU32(base, device + kDepthStencilOffset));
+    gta4::scene_producer::RasterChanged(base, device, gta4::scene_producer::RasterGroup::kDepth);
+  }
   SetDepthStencilCommand command{};
   command.device = device;
   command.surface = CaptureSurfaceDescriptor(base, surface);
   command.trace_wrapper = surface;
   command.trace_caller = uint32_t(ctx.lr);
   SubmitNativeCommand(command);
+}
+
+namespace {
+void UpdateStreamBinding(uint8_t* base, uint32_t device, uint32_t stream, uint32_t buffer,
+                         uint32_t offset, uint32_t stride, uint64_t dirty_mask) {
+  if (buffer) {
+    const uint32_t resource_address = LoadU32(base, buffer + 24) + offset;
+    const uint32_t full_resource_size = LoadU32(base, buffer + 28) & kResourceSizeMask;
+    const uint32_t resource_size = offset < full_resource_size ? full_resource_size - offset : 0;
+    StoreU32(base, device + kStreamSizeBase - stream * 8, resource_size);
+    StoreU32(base, device + kStreamFetchBase - stream * 8,
+             EncodeNativeFetchAddress(resource_address));
+    StoreU64(base, device + 24, LoadU64(base, device + 24) | dirty_mask);
+  }
+
+  const uint32_t slot = device + kStreamBufferBase + stream * 4;
+  RetireNativeBoundResource(base, device, LoadU32(base, slot));
+  StoreU32(base, slot, buffer);
+  const uint32_t stride_words = (stride >> 2) & 0xFF;
+  StoreU8(base, device + 12520 + stream, uint8_t(stride_words));
+  if (stride_words && stride_words != LoadU8(base, device + 11824 + stream)) {
+    StoreU64(base, device + 16, LoadU64(base, device + 16) | uint64_t(0x00080000));
+  }
+}
+
+void scene_geometry::PublishIndexedGeometry(uint8_t* base, uint32_t device, uint32_t declaration,
+                                           uint32_t vertex, uint32_t indices, uint32_t topology,
+                                           uint32_t count) {
+  if (declaration && declaration != LoadU32(base, kCachedDeclaration)) {
+    StoreU32(base, kCachedDeclaration, declaration);
+    const uint32_t layout = LoadU32(base, declaration);
+    StoreU32(base, device + kVertexDeclarationOffset, layout);
+    StoreU64(base, device + 16, LoadU64(base, device + 16) | uint64_t(0x00080000));
+    SubmitNativeVertexDeclaration(base, device, layout);
+    gta4::scene_producer::BindLayout(device, layout);
+  }
+  const uint32_t index_buffer = LoadU32(base, indices + 12);
+  RetireNativeBoundResource(base, device, LoadU32(base, device + kIndexBufferOffset));
+  StoreU32(base, device + kIndexBufferOffset, index_buffer);
+  const uint32_t stream = LoadU32(base, vertex + 28);
+  const uint32_t stride = LoadU32(base, vertex + 12);
+  StoreU32(base, kCachedStreamWrapper, vertex);
+  UpdateStreamBinding(base, device, 0, stream, 0, stride, 1);
+  const gta4::scene_producer::IndexedMesh mesh{{stream, 0, stride}, index_buffer};
+
+  scene::PrimitiveInput primitive;
+  primitive.source = scene::PrimitiveInput::Source::kIndexed;
+  primitive.count = count;
+  primitive.topology = topology;
+  primitive.restart = (LoadU32(base, device + 10568) & uint32_t(1u << 21)) != 0;
+  primitive.restart_index = LoadU32(base, device + 10444) & 0x00FFFFFF;
+  ConsumeNativeDrawDirtyState(base, device);
+  temporal_host::Draw(base, device);
+  gta4::scene_producer::DrawMesh(base, device, mesh, primitive, GetNativeLightingContext());
+}
+}  // namespace
+
+namespace {
+bool PublishPrimitiveRange(PPCContext& ctx, uint8_t* base, bool indexed) {
+  if (!scene::UsesSceneBackend() || g_active_native_capture.active ||
+      PhoneCaptureActive() || TvDetailActive()) return false;
+
+  // RAGE range entry points take a title primitive type, first element, and
+  // element count. The retail primitive counter also handles incomplete lists.
+  const uint32_t topology = LoadU32(base, scene_geometry::kPrimitiveTable +
+                                             ctx.r3.u32 * sizeof(uint32_t));
+  const uint32_t first = ctx.r4.u32;
+  const auto count = InvokeGuest(ctx, base, sub_828BFCC0, ctx.r3.u32, ctx.r5.u32).r3.u32;
+  constexpr uint32_t kTopologyRanges = 0x820B8DC0;
+  const uint32_t range = kTopologyRanges + topology * 2 * sizeof(uint32_t);
+  scene::PrimitiveInput primitive;
+  primitive.first = first;
+  primitive.topology = topology;
+  primitive.count = count * LoadU32(base, range) + LoadU32(base, range + sizeof(uint32_t));
+  const uint32_t device = LoadU32(base, scene_geometry::kDevice);
+  if (indexed) {
+    primitive.source = scene::PrimitiveInput::Source::kIndexed;
+    primitive.restart = (LoadU32(base, device + 10568) & uint32_t(1u << 21)) != 0;
+    primitive.restart_index = LoadU32(base, device + 10444) & 0x00FFFFFF;
+  }
+  ConsumeNativeDrawDirtyState(base, device);
+  temporal_host::Draw(base, device);
+  gta4::scene_producer::Draw(base, device, primitive, GetNativeLightingContext(),
+                             gta4::scene_producer::DrawOwner::kRange);
+  ctx.r3.u64 = device;
+  return true;
+}
+}  // namespace
+
+extern "C" void sub_828BFD68(PPCContext& ctx, uint8_t* base) {
+  if (!PublishPrimitiveRange(ctx, base, true)) __imp__sub_828BFD68(ctx, base);
+}
+
+extern "C" void sub_828BFDD8(PPCContext& ctx, uint8_t* base) {
+  if (!PublishPrimitiveRange(ctx, base, false)) __imp__sub_828BFDD8(ctx, base);
 }
 
 extern "C" void sub_82A3B690(PPCContext& ctx, uint8_t* base) {
@@ -5328,32 +5514,22 @@ extern "C" void sub_82A3B690(PPCContext& ctx, uint8_t* base) {
     return;
   }
 
-  if (buffer) {
-    const uint32_t resource_address = LoadU32(base, buffer + 24) + offset;
-    const uint32_t full_resource_size = LoadU32(base, buffer + 28) & kResourceSizeMask;
-    const uint32_t resource_size = offset < full_resource_size ? full_resource_size - offset : 0;
-    StoreU32(base, device + kStreamSizeBase - stream * 8, resource_size);
-    StoreU32(base, device + kStreamFetchBase - stream * 8,
-             EncodeNativeFetchAddress(resource_address));
-    StoreU64(base, device + 24, LoadU64(base, device + 24) | dirty_mask);
-  }
+  UpdateStreamBinding(base, device, stream, buffer, offset, stride, dirty_mask);
 
-  const uint32_t slot = device + kStreamBufferBase + stream * 4;
-  RetireNativeBoundResource(base, device, LoadU32(base, slot));
-  StoreU32(base, slot, buffer);
-  const uint32_t stride_words = (stride >> 2) & 0xFF;
-  StoreU8(base, device + 12520 + stream, uint8_t(stride_words));
-  if (stride_words && stride_words != LoadU8(base, device + 11824 + stream)) {
-    StoreU64(base, device + 16, LoadU64(base, device + 16) | uint64_t(0x00080000));
+  if (scene::UsesSceneBackend()) {
+    if (!g_active_native_capture.active) {
+      gta4::scene_producer::BindStream(device,stream,buffer,offset,stride);
+      return;
+    }
+    gta4::scene_producer::RecordStreamHandle(device,stream,buffer);
   }
-
   SetVertexStreamCommand command{};
   command.device = device;
   command.stream = stream;
   command.buffer = buffer;
   command.offset = offset;
   command.stride = stride;
-  command.stride_words = stride_words;
+  command.stride_words = (stride >> 2) & 0xFF;
   SubmitNativeCommand(command);
 }
 
@@ -5371,6 +5547,13 @@ extern "C" void sub_82A3B7B0(PPCContext& ctx, uint8_t* base) {
   RetireNativeBoundResource(base, device, LoadU32(base, slot));
   StoreU32(base, slot, buffer);
 
+  if (scene::UsesSceneBackend()) {
+    if (!g_active_native_capture.active) {
+      gta4::scene_producer::BindIndices(device,buffer);
+      return;
+    }
+    gta4::scene_producer::RecordIndexHandle(device,buffer);
+  }
   SetIndexBufferCommand command{};
   command.device = device;
   command.buffer = buffer;
@@ -5484,6 +5667,7 @@ extern "C" void sub_82A4A600(PPCContext& ctx, uint8_t* base) {
   }
 
   if (outermost) {
+    if (lock_state.guest_write) gta4::scene_resources::PublishResourceWrite(resource);
     ResourceUnlockCommand command;
     command.resource = resource;
     command.access = lock_state.guest_write ? ResourceUnlockAccess::kGuestWrite
@@ -5520,9 +5704,8 @@ extern "C" void sub_828E0048(PPCContext& ctx, uint8_t* base) {
     }
   }
 
-  // Preserve the complete retail binding path, including the virtual resource
-  // accessor that converts the owner into the inner D3D texture handle.
-  __imp__sub_828E0048(ctx, base);
+  if (scene::UsesSceneBackend()) scene_materials::BindTextureOwner(ctx, base);
+  else __imp__sub_828E0048(ctx, base);
 }
 
 extern "C" void sub_82A44B78(PPCContext& ctx, uint8_t* base) {
@@ -5596,6 +5779,7 @@ extern "C" void sub_82A44B78(PPCContext& ctx, uint8_t* base) {
   }
 
   StoreU32(base, slot, texture);
+  if (scene::UsesSceneBackend()) gta4::scene_producer::RecordTextureBinding(base, device, stage, texture);
   RetireNativeBoundResource(base, device, previous);
   SetTextureCommand command{};
   command.device = device;
@@ -5633,6 +5817,7 @@ extern "C" void sub_82A424A8(PPCContext& ctx, uint8_t* base) {
   const uint32_t shader = ctx.r4.u32;
   ApplyNativeShaderState(ctx, base, __imp__sub_82A424A8);
   TrackNativeShaderBinding(device, ShaderStage::kPixel, shader);
+  if (rex::graphics::gta4_native::scene::UsesSceneBackend() && !g_active_native_capture.active) {gta4::scene_producer::BindProgram(device,false,shader);return;}
   SetShaderCommand command{
       {sizeof(SetShaderCommand), CommandType::kSetPixelShader}, device, shader};
   SubmitNativeCommand(command);
@@ -5658,6 +5843,7 @@ extern "C" void sub_82A42760(PPCContext& ctx, uint8_t* base) {
   const uint32_t shader = ctx.r4.u32;
   ApplyNativeShaderState(ctx, base, __imp__sub_82A42760);
   TrackNativeShaderBinding(device, ShaderStage::kVertex, shader);
+  if (rex::graphics::gta4_native::scene::UsesSceneBackend() && !g_active_native_capture.active) {gta4::scene_producer::BindProgram(device,true,shader);return;}
   SetShaderCommand command{
       {sizeof(SetShaderCommand), CommandType::kSetVertexShader}, device, shader};
   SubmitNativeCommand(command);
@@ -5678,6 +5864,7 @@ extern "C" void sub_82A42930(PPCContext& ctx, uint8_t* base) {
 
   SubmitNativeVertexDeclaration(base, device, declaration);
 
+  if (rex::graphics::gta4_native::scene::UsesSceneBackend() && !g_active_native_capture.active) {gta4::scene_producer::BindLayout(device,declaration);return;}
   SetVertexDeclarationCommand command{};
   command.device = device;
   command.declaration = declaration;
@@ -5696,10 +5883,43 @@ extern "C" void sub_82A3A890(PPCContext& ctx, uint8_t* base) {
   StoreU64(base, device + 16, LoadU64(base, device + 16) | uint64_t(0x4000000000));
 
   SubmitNativeVertexDeclaration(base, device, declaration);
+  if (rex::graphics::gta4_native::scene::UsesSceneBackend() && !g_active_native_capture.active) {gta4::scene_producer::BindLayout(device,declaration);return;}
   SetVertexDeclarationCommand command{};
   command.device = device;
   command.declaration = declaration;
   SubmitNativeCommand(command);
+}
+
+static uint32_t BeginInlineVertices(PPCContext& ctx, uint8_t* base, uint32_t device,
+                                    uint32_t primitive_type, uint32_t vertex_count, uint32_t stride) {
+  if (g_pending_draw_primitive_up.vertex_data) {
+    FreeAlignedGuestAllocation(ctx, base, g_pending_draw_primitive_up.vertex_data);
+    g_pending_draw_primitive_up = {};
+  }
+
+  const uint64_t vertex_data_size_64 = uint64_t(vertex_count) * uint64_t(stride);
+  if (!vertex_data_size_64 || vertex_data_size_64 > UINT32_MAX) {
+    return 0;
+  }
+  const uint32_t vertex_data_size = uint32_t(vertex_data_size_64);
+  const uint32_t vertex_data =
+      InvokeGuest(ctx, base, D3D_MemAllocAligned, vertex_data_size, 16).r3.u32;
+  if (!vertex_data) {
+    return 0;
+  }
+
+  const NativeDirtyState dirty_state = ConsumeNativeDrawDirtyState(base, device);
+  StoreU32(base, device + kUpCommandWriteOffset, LoadU32(base, device + 48));
+  StoreU32(base, device + kUpVertexDataOffset, vertex_data);
+  StoreU32(base, device + kUpVertexWordCountOffset, vertex_data_size >> 2);
+  g_pending_draw_primitive_up.device = device;
+  g_pending_draw_primitive_up.primitive_type = primitive_type;
+  g_pending_draw_primitive_up.vertex_count = vertex_count;
+  g_pending_draw_primitive_up.stride = stride;
+  g_pending_draw_primitive_up.vertex_data = vertex_data;
+  g_pending_draw_primitive_up.vertex_data_size = vertex_data_size;
+  g_pending_draw_primitive_up.dirty_state = dirty_state;
+  return vertex_data;
 }
 
 extern "C" void sub_82A3DAB0(PPCContext& ctx, uint8_t* base) {
@@ -5716,40 +5936,247 @@ extern "C" void sub_82A3DAB0(PPCContext& ctx, uint8_t* base) {
         call, ctx.lr, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
   }
 
-  if (g_pending_draw_primitive_up.vertex_data) {
-    FreeAlignedGuestAllocation(ctx, base, g_pending_draw_primitive_up.vertex_data);
-    g_pending_draw_primitive_up = {};
-  }
+  ctx.r3.u32 = BeginInlineVertices(ctx, base, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
+}
 
+static void PublishSceneInlineVertices(PPCContext& ctx, uint8_t* base, uint32_t device,
+                                     gta4::scene_producer::DrawOwner owner, const scene::MaterialDispatch* fullscreen = nullptr) {
+  const auto& pending = g_pending_draw_primitive_up;
+  scene::PrimitiveInput primitive;
+  primitive.source = scene::PrimitiveInput::Source::kInline;
+  primitive.topology = pending.primitive_type;
+  primitive.count = pending.vertex_count;
+  primitive.inline_stride = pending.stride;
+  primitive.inline_vertices = {base + pending.vertex_data, pending.vertex_data_size};
+  ConsumeNativeDrawDirtyState(base, device);
+  temporal_host::Draw(base, device);
+  gta4::scene_producer::Draw(base, device, primitive, GetNativeLightingContext(), owner, fullscreen);
+  FreeAlignedGuestAllocation(ctx, base, pending.vertex_data);
+  g_pending_draw_primitive_up = {};
+}
+
+#include "gta4_scene_rectangles.inc"
+
+namespace {
+constexpr uint32_t kImmediateVertices = 0x831C2D28;
+constexpr uint32_t kImmediatePrimitive = 0x831C2D30;
+constexpr uint32_t kImmediateCount = 0x831C2D38;
+constexpr uint32_t kImmediateCursor = 0x831C2D3C;
+
+bool UsesSceneInlineWriter() {
+  return scene::UsesSceneBackend() && !g_active_native_capture.active &&
+         !PhoneCaptureActive() && !TvDetailActive();
+}
+
+uint32_t BeginRageInline(PPCContext& ctx, uint8_t* base, uint32_t primitive,
+                         uint32_t count, uint32_t stride) {
+  const uint32_t topology = LoadU32(base, 0x82B0B530u + primitive * uint32_t(sizeof(uint32_t)));
+  const uint32_t device = LoadU32(base, scene_geometry::kDevice);
+  const uint32_t vertices = BeginInlineVertices(ctx, base, device, topology, count, stride);
+  g_pending_draw_primitive_up.rage_inline = vertices != 0;
+  return vertices;
+}
+
+bool CommitRageInline(PPCContext& ctx, uint8_t* base, const scene::MaterialDispatch* fullscreen = nullptr) {
+  const uint32_t device = LoadU32(base, scene_geometry::kDevice);
+  const auto& pending = g_pending_draw_primitive_up;
+  if (!pending.rage_inline || pending.device != device) return false;
+  ctx.r3.u64 = device;
+  StoreU32(base, device + 48, LoadU32(base, device + kUpCommandWriteOffset));
+  auto owner = gta4::scene_producer::DrawOwner::kImmediate;
+  if (fullscreen) owner = fullscreen->kind == scene::PassSource::kProcedure ?
+      gta4::scene_producer::DrawOwner::kProcedure : gta4::scene_producer::DrawOwner::kFullscreen;
+  PublishSceneInlineVertices(ctx, base, device, owner, fullscreen);
+  return true;
+}
+}
+
+namespace scene_triangles {
+// All three renderer methods build 52-byte vertices in a triangle list. The
+// batch can be split during a single effect or finished by the enclosing group.
+void BeginTriangles(PPCContext& ctx, uint8_t* base) {
+  ctx.r3.u32 = BeginInlineVertices(ctx, base, ctx.r3.u32, 4, ctx.r5.u32, 52);
+}
+void CommitTriangles(PPCContext& ctx, uint8_t* base) {
   const uint32_t device = ctx.r3.u32;
-  const uint32_t primitive_type = ctx.r4.u32;
-  const uint32_t vertex_count = ctx.r5.u32;
-  const uint32_t stride = ctx.r6.u32;
-  const uint64_t vertex_data_size_64 = uint64_t(vertex_count) * uint64_t(stride);
-  if (!vertex_data_size_64 || vertex_data_size_64 > UINT32_MAX) {
-    ctx.r3.u32 = 0;
-    return;
-  }
-  const uint32_t vertex_data_size = uint32_t(vertex_data_size_64);
-  const uint32_t vertex_data =
-      InvokeGuest(ctx, base, D3D_MemAllocAligned, vertex_data_size, 16).r3.u32;
-  if (!vertex_data) {
-    ctx.r3.u32 = 0;
-    return;
-  }
+  StoreU32(base, device + 48, LoadU32(base, device + kUpCommandWriteOffset));
+  if (g_pending_draw_primitive_up.device == device && g_pending_draw_primitive_up.vertex_data)
+    PublishSceneInlineVertices(ctx, base, device, gta4::scene_producer::DrawOwner::kTriangleBatch);
+}
+#include "gta4_scene_triangle_writers.inc"
+}  // namespace scene_triangles
 
-  const NativeDirtyState dirty_state = ConsumeNativeDrawDirtyState(base, device);
-  StoreU32(base, device + kUpCommandWriteOffset, LoadU32(base, device + 48));
-  StoreU32(base, device + kUpVertexDataOffset, vertex_data);
-  StoreU32(base, device + kUpVertexWordCountOffset, vertex_data_size >> 2);
-  g_pending_draw_primitive_up.device = device;
-  g_pending_draw_primitive_up.primitive_type = primitive_type;
-  g_pending_draw_primitive_up.vertex_count = vertex_count;
-  g_pending_draw_primitive_up.stride = stride;
-  g_pending_draw_primitive_up.vertex_data = vertex_data;
-  g_pending_draw_primitive_up.vertex_data_size = vertex_data_size;
-  g_pending_draw_primitive_up.dirty_state = dirty_state;
-  ctx.r3.u32 = vertex_data;
+extern "C" void sub_8231FD20(PPCContext& ctx, uint8_t* base) {
+  if (UsesSceneInlineWriter()) scene_triangles::DrawTriangles(ctx, base);
+  else __imp__sub_8231FD20(ctx, base);
+}
+extern "C" void sub_8233ED88(PPCContext& ctx, uint8_t* base) {
+  if (UsesSceneInlineWriter()) scene_triangles::AppendTriangles(ctx, base);
+  else __imp__sub_8233ED88(ctx, base);
+}
+extern "C" void sub_8233F608(PPCContext& ctx, uint8_t* base) {
+  if (UsesSceneInlineWriter()) scene_triangles::DrawTriangleGroups(ctx, base);
+  else __imp__sub_8233F608(ctx, base);
+}
+
+extern "C" void sub_828BF248(PPCContext& ctx, uint8_t* base) {
+  if (!UsesSceneInlineWriter()) { __imp__sub_828BF248(ctx, base); return; }
+  ctx.r3.u32 = BeginRageInline(ctx, base, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
+}
+
+static void SelectImmediateLayout(PPCContext& ctx, uint8_t* base) {
+  if (!LoadU32(base, 0x831C3DDC) && !LoadU32(base, 0x831C3DE4)) {
+    ctx.r3.u64 = 1;
+    ctx.lr = 0x828C2228;
+    sub_828C20B0(ctx, base);
+    ctx.r3.u64 = ctx.r3.u32 != 0;
+    ctx.r4.u64 = 0;
+    ctx.lr = 0x828C223C;
+    sub_828C00B0(ctx, base);
+  }
+  ctx.r3.u64 = LoadU32(base, 0x831C2298);
+  ctx.lr = 0x828C2248;
+  sub_828BF1F8(ctx, base);
+}
+
+// RAGE exposes this buffer to multiple vertex writers between begin and end.
+// The cursor, primitive and capacity remain guest-visible until commit.
+extern "C" void sub_828C21D0(PPCContext& ctx, uint8_t* base) {
+  if (!UsesSceneInlineWriter()) {
+    __imp__sub_828C21D0(ctx, base);
+    return;
+  }
+  const uint32_t primitive = ctx.r3.u32, count = ctx.r4.u32;
+  scene_geometry::GeometryFrame frame(ctx, base);
+  ctx.r31.u32 = primitive;
+  ctx.r30.u32 = count;
+  SelectImmediateLayout(ctx, base);
+  ctx.lr = 0x828C2258;
+  ctx.r3.u64 = BeginRageInline(ctx, base, primitive, count, 36);
+  StoreU32(base, kImmediateVertices, ctx.r3.u32);
+  StoreU32(base, kImmediatePrimitive, primitive);
+  StoreU32(base, kImmediateCursor, 0);
+  StoreU32(base, kImmediateCount, count);
+}
+
+static bool VerifyScenePasses() {
+  static const bool enabled = [] {
+    const char* value = std::getenv("LIBERTY_SCENE_VERIFY_PASSES");
+    return value && std::strcmp(value, "1") == 0;
+  }();
+  return enabled;
+}
+
+static void EndImmediate(PPCContext& ctx, uint8_t* base, const scene::MaterialDispatch* fullscreen) {
+  // sub_828C2290 advances the guest write pointer after each vertex. The
+  // pending allocation retains the original address needed for submission.
+  if (LoadU32(base, kImmediateVertices)) {
+    if (!fullscreen && VerifyScenePasses()) {
+      static thread_local std::unordered_map<uint32_t, uint64_t> calls;
+      const auto count = ++calls[uint32_t(ctx.lr)];
+      if (std::has_single_bit(count))
+        REXLOG_INFO("gta4-scene-immediate: caller={:08X} count={} phase={}", uint32_t(ctx.lr), count, gta4::gpu_pass::current.retail_phase);
+    }
+    const uint32_t stack = ctx.r1.u32;
+    StoreU32(base, stack - 8, uint32_t(ctx.lr));
+    StoreU64(base, stack - 16, ctx.r31.u64);
+    ctx.r1.u32 = stack - 96;
+    StoreU32(base, ctx.r1.u32, stack);
+    ctx.r31.u64 = kImmediateCount;
+    ctx.lr = 0x828C2328;
+    if (!CommitRageInline(ctx, base, fullscreen)) sub_828BF270(ctx, base);
+    ctx.r1.u32 = stack;
+    ctx.r31.u64 = LoadU64(base, stack - 16);
+    ctx.lr = LoadU32(base, stack - 8);
+    StoreU32(base, kImmediateVertices, 0);
+  }
+  StoreU32(base, kImmediateCount, 0);
+}
+
+extern "C" void sub_828C2300(PPCContext& ctx, uint8_t* base) {
+  if (UsesSceneInlineWriter()) EndImmediate(ctx, base, nullptr);
+  else __imp__sub_828C2300(ctx, base);
+}
+
+#include "gta4_scene_screen_layers.inc"
+#include "gta4_scene_procedures.inc"
+
+void gta4::scene_producer::ExecuteRadarCommand(PPCContext& ctx, uint8_t* base) {
+  scene_procedures::Execute<0x821BD138>(ctx, base);
+}
+void gta4::scene_producer::ExecuteRadarSection(PPCContext& ctx, uint8_t* base) {
+  scene_procedures::Execute<0x821BD238>(ctx, base);
+}
+
+#include "gta4_scene_fullscreen.inc"
+
+void gta4::scene_producer::ExecuteFullscreen(PPCContext& ctx, uint8_t* base) {
+  if (!UsesSceneInlineWriter()) return __imp__sub_822CF300(ctx, base);
+  scene_fullscreen::Render(ctx,base,[](PPCContext& call,uint8_t* memory,uint32_t postfx,
+                                       uint32_t target,uint32_t technique,uint32_t pass) {
+    const scene::MaterialDispatch fullscreen{postfx,target,technique,pass,scene::PassSource::kPostProcess};
+    EndImmediate(call,memory,&fullscreen);
+  });
+}
+
+extern "C" void sub_827BEFF0(PPCContext& ctx, uint8_t* base) {
+  if (!UsesSceneInlineWriter()) {
+    __imp__sub_827BEFF0(ctx, base);
+    return;
+  }
+  scene_materials::GuestFrame frame(ctx, base, 112, 0x827BEFF8, __savegprlr_29, __restgprlr_29);
+  ctx.r31.u64 = ctx.r3.u64;
+  ctx.r29.u64 = ctx.r4.u64;
+  ctx.r30.u64 = ctx.r5.u64;
+  if (!ctx.r30.u32) { ctx.r3.u64 = 0; return; }
+  if (!LoadU32(base, ctx.r31.u32)) {
+    ctx.lr = 0x827BF030;
+    sub_827BE6C0(ctx, base);
+  }
+  ctx.r3.u64 = LoadU32(base, ctx.r31.u32);
+  ctx.lr = 0x827BF038;
+  sub_828BF1F8(ctx, base);
+  ctx.lr = 0x827BF048;
+  ctx.r3.u64 = BeginRageInline(ctx, base, ctx.r29.u32, ctx.r30.u32, 16);
+  if (ctx.r3.u32) StoreU32(base, ctx.r31.u32 + 4, ctx.r3.u32 + ctx.r30.u32 * 16);
+}
+
+namespace {
+void BeginInlineGrid(PPCContext& ctx, uint8_t* base, bool strip) {
+  const uint32_t stack = ctx.r1.u32;
+  StoreU32(base, stack - 8, uint32_t(ctx.lr));
+  StoreU64(base, stack - 16, ctx.r31.u64);
+  if (strip) StoreU64(base, stack - 24, ctx.r30.u64);
+  ctx.r1.u32 = stack - (strip ? 112 : 96);
+  StoreU32(base, ctx.r1.u32, stack);
+  ctx.r31.u64 = ctx.r3.u64;
+  if (strip) ctx.r30.u64 = ctx.r4.u64;
+  ctx.r3.u64 = LoadU32(base, 0x8318FF60);
+  ctx.lr = strip ? 0x827EF768 : 0x827EF710;
+  sub_828BF1F8(ctx, base);
+  const uint32_t count = strip ? 2 * (ctx.r30.u32 + 1) * ctx.r31.u32 : 4 * ctx.r31.u32;
+  ctx.lr = strip ? 0x827EF780 : 0x827EF720;
+  ctx.r3.u64 = BeginRageInline(ctx, base, strip ? 4 : 6, count, 108);
+  StoreU32(base, 0x8318FF58, ctx.r3.u32);
+  ctx.r1.u32 = stack;
+  ctx.lr = LoadU32(base, stack - 8);
+  ctx.r31.u64 = LoadU64(base, stack - 16);
+  if (strip) ctx.r30.u64 = LoadU64(base, stack - 24);
+}
+}
+
+extern "C" void sub_827EF6F0(PPCContext& ctx, uint8_t* base) {
+  if (UsesSceneInlineWriter()) BeginInlineGrid(ctx, base, false);
+  else __imp__sub_827EF6F0(ctx, base);
+}
+
+extern "C" void sub_827EF740(PPCContext& ctx, uint8_t* base) {
+  if (UsesSceneInlineWriter()) BeginInlineGrid(ctx, base, true);
+  else __imp__sub_827EF740(ctx, base);
+}
+
+extern "C" void sub_828BF270(PPCContext& ctx, uint8_t* base) {
+  if (!UsesSceneInlineWriter() || !CommitRageInline(ctx, base)) __imp__sub_828BF270(ctx, base);
 }
 
 extern "C" void sub_82A3DF50(PPCContext& ctx, uint8_t* base) {
@@ -5774,6 +6201,10 @@ extern "C" void sub_82A3DF50(PPCContext& ctx, uint8_t* base) {
     return;
   }
 
+  if (rex::graphics::gta4_native::scene::UsesSceneBackend() && !g_active_native_capture.active && !PhoneCaptureActive() && !TvDetailActive()) {
+    PublishSceneInlineVertices(ctx, base, device, gta4::scene_producer::DrawOwner::kDevice);
+    return;
+  }
   DrawPrimitiveUpCommand command{};
   command.device = device;
   ApplyDrawLightingContext(command, GetNativeLightingContext());
@@ -5809,6 +6240,14 @@ extern "C" void sub_82A3DF60(PPCContext& ctx, uint8_t* base) {
   }
 
   const uint32_t device = ctx.r3.u32;
+  if (rex::graphics::gta4_native::scene::UsesSceneBackend() && !g_active_native_capture.active && !PhoneCaptureActive() && !TvDetailActive()) {
+    rex::graphics::gta4_native::scene::PrimitiveInput primitive;
+    primitive.topology=ctx.r4.u32;primitive.first=ctx.r5.u32;primitive.count=ctx.r6.u32;
+    ConsumeNativeDrawDirtyState(base,device);
+    temporal_host::Draw(base,device);
+    gta4::scene_producer::Draw(base,device,primitive,GetNativeLightingContext());
+    return;
+  }
   DrawPrimitiveCommand command{};
   command.device = device;
   ApplyDrawLightingContext(command, GetNativeLightingContext());
@@ -5820,13 +6259,62 @@ extern "C" void sub_82A3DF60(PPCContext& ctx, uint8_t* base) {
   SubmitNativeCommand(command);
 }
 
-void SubmitNativeResolve(uint8_t* base, uint32_t device, uint32_t flags,
+bool DirectSceneAttachment() {
+  return scene::UsesSceneBackend() && !g_active_native_capture.active &&
+         !PhoneCaptureActive() && !TvDetailActive() && !g_fire_context.occurrence;
+}
+
+enum class AttachmentSource { kRagePass, kDevice };
+struct {
+  std::atomic<uint64_t> pass_clears{0}, pass_resolves{0}, device_clears{0}, device_resolves{0},
+                        adapter_clears{0}, adapter_resolves{0};
+} attachment_counts;
+
+template <class Command>
+bool SubmitAttachment(const Command& command, const gta4::scene_producer::AttachmentState* state,
+                      AttachmentSource source) {
+  if (!state) return SubmitNativeCommand(command);
+  const scene::AttachmentPass pass{state->view, command, scene::executing_command, gta4::gpu_pass::current};
+  auto* graphics = GetNativeGraphicsSystem();
+  const bool accepted = state->view && graphics && graphics->SubmitTitleAttachmentPass(kTitleId, pass);
+  GTA4_HelpTraceNativeSubmission(uint32_t(command.header.type), command.device, accepted, false);
+  if (accepted) {
+    const bool pass_owned = source == AttachmentSource::kRagePass;
+    if constexpr (std::is_same_v<Command, ClearCommand>)
+      (pass_owned ? attachment_counts.pass_clears : attachment_counts.device_clears).fetch_add(1,std::memory_order_relaxed);
+    else {
+      (pass_owned ? attachment_counts.pass_resolves : attachment_counts.device_resolves).fetch_add(1,std::memory_order_relaxed);
+      if (!pass_owned) {
+        static thread_local std::unordered_set<uint32_t> seen;
+        if (seen.insert(command.trace_caller).second)
+          REXLOG_INFO("gta4-scene-attachment: device resolve caller={:08X} origin={}",command.trace_caller,command.trace_origin);
+      }
+    }
+  }
+  if (!accepted) REXLOG_ERROR("gta4-scene-source: attachment rejected type={} device={:08X}",
+                              uint32_t(command.header.type), command.device);
+  return accepted;
+}
+
+void SubmitNativeResolve(AttachmentSource source, uint8_t* base, uint32_t device, uint32_t flags,
                          const ResolveRectangle* source_rectangle, uint32_t destination_texture,
                          const ResolvePoint* destination_point, uint32_t destination_level,
                          uint32_t destination_slice_or_face, const uint32_t* clear_color_bits,
                          double clear_depth, uint32_t clear_stencil, uint32_t parameters,
                          uint32_t trace_origin, uint32_t trace_caller, uint32_t trace_owner,
                          uint32_t trace_source_wrapper = 0) {
+  if (source == AttachmentSource::kRagePass && trace_origin == 1) {
+    if (g_tv_final_path_active) ++g_tv_final_resolve_count;
+    if (trace_caller == kScriptRtResolveCaller && g_tv_watching.load(std::memory_order_relaxed) &&
+        (!TvTraceConfig().enabled || destination_texture == TvDetailScriptTexture()) && ConsumeTvEventTraceBudget()) {
+      REXLOG_INFO("gta4-tv-script-rt-resolve: session={} final={} movie={} rect={} bink={}:{} "
+                  "caller={:08X} device={:08X} flags={:08X} destination={:08X} level={} slice={}",
+          g_tv_session_id.load(std::memory_order_relaxed), g_tv_final_sequence,
+          g_tv_last_movie_sequence.load(std::memory_order_relaxed), g_tv_last_rect_sequence.load(std::memory_order_relaxed),
+          g_tv_last_bink_sequence.load(std::memory_order_relaxed), g_tv_last_bink_result.load(std::memory_order_relaxed),
+          trace_caller, device, flags, destination_texture, destination_level, destination_slice_or_face);
+    }
+  }
   if (!device || !destination_texture) {
     return;
   }
@@ -5835,13 +6323,21 @@ void SubmitNativeResolve(uint8_t* base, uint32_t device, uint32_t flags,
   command.device = device;
   command.flags = flags;
   const uint32_t source_index = flags & 7;
-  uint32_t source_surface = 0;
-  if (source_index == 4) {
-    source_surface = LoadU32(base, device + kDepthStencilOffset);
-  } else if (source_index < kRenderTargetCount) {
-    source_surface = LoadU32(base, device + (kRenderTargetBase + source_index) * sizeof(uint32_t));
+  const bool direct = DirectSceneAttachment();
+  gta4::scene_producer::AttachmentState attachment;
+  if (direct) {
+    attachment = gta4::scene_producer::AttachmentFor(base, device);
+    if (attachment.view) {
+      if (source_index == 4) command.source = attachment.view->depth;
+      else if (source_index < kRenderTargetCount) command.source = attachment.view->colors[source_index];
+    }
+  } else {
+    uint32_t source_surface = 0;
+    if (source_index == 4) source_surface = LoadU32(base, device + kDepthStencilOffset);
+    else if (source_index < kRenderTargetCount)
+      source_surface = LoadU32(base, device + (kRenderTargetBase + source_index) * sizeof(uint32_t));
+    command.source = CaptureSurfaceDescriptor(base, source_surface);
   }
-  command.source = CaptureSurfaceDescriptor(base, source_surface);
   command.flags = NormalizeResolveSampleFlags(command.flags, command.source.sample_type);
 
   command.source_rectangle_valid = source_rectangle != nullptr;
@@ -5854,6 +6350,7 @@ void SubmitNativeResolve(uint8_t* base, uint32_t device, uint32_t flags,
   command.trace_caller = trace_caller;
   command.trace_owner = trace_owner;
   command.trace_source_wrapper = trace_source_wrapper;
+  if (!g_active_native_capture.active) scene_postfx::Apply(command);
   for (uint32_t index = 0; index < 6; ++index) {
     command.destination_fetch[index] =
         LoadU32(base, destination_texture + 28 + index * sizeof(uint32_t));
@@ -5906,8 +6403,24 @@ void SubmitNativeResolve(uint8_t* base, uint32_t device, uint32_t flags,
     command.depth_format = LoadU32(base, parameters + 8);
   }
   temporal_host::Draw(base,command.device);
-  SubmitNativeCommand(command);
+  SubmitAttachment(command, direct ? &attachment : nullptr, source);
   RetireNativeBoundResource(base, device, destination_texture);
+}
+
+#include "gta4_scene_target_resolve.inc"
+
+extern "C" void sub_828DA540(PPCContext& ctx, uint8_t* base) {
+  const uint32_t wrapper = ctx.r3.u32;
+  scene_postfx::Resolve(base, wrapper, uint32_t(ctx.lr));
+  if (!DirectSceneAttachment())
+    return __imp__sub_828DA540(ctx, base);
+  const auto pass = scene_target::Evaluate(base, wrapper, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
+  if (!pass) return;
+  SubmitNativeResolve(AttachmentSource::kRagePass, base, pass->device, pass->flags, &pass->extent, pass->texture,
+      pass->point ? &*pass->point : nullptr, 0, pass->slice,
+      pass->color ? pass->color->data() : nullptr, pass->depth, pass->stencil, 0, 1,
+      pass->caller, wrapper);
+  ctx.r3.u64 = pass->device;
 }
 
 ResolveRectangle LoadResolveRectangle(uint8_t* base, uint32_t address) {
@@ -6264,13 +6777,14 @@ extern "C" void sub_822D1710(PPCContext& ctx, uint8_t* base) {
 
   // GTACompositePostFx clears its private texture stages and executes the
   // complete stock tone-map/DOF/bloom/motion-blur draw inside this wrapper.
-  // Resolve the active device through the same postfx+108 link consumed by
-  // sub_822CFC00, and keep the typed phase balanced across the original call.
+  // Keep the typed phase balanced across the original call.
   const uint32_t postfx = ctx.r3.u32;
-  const uint32_t postfx_device_link = postfx ? LoadU32(base, postfx + 108) : 0;
-  const uint32_t device = postfx_device_link ? LoadU32(base, postfx_device_link + 24) : 0;
+  // postfx+108 is the effect object; its +24 is material metadata, not a
+  // device. The generated target bind/resolve helpers use this device global.
+  const uint32_t device = LoadU32(base,kDeferredDeviceGlobal);
   const uint32_t caller = ctx.lr;
 
+  const scene_postfx::Scope postfx_scope(base,postfx,device);
   SubmitEnvironmentalData(base, device, postfx);
   ScopedNativeLightingExecution lighting_scope(
       base, 0x822D1710, RenderExecutionStage::kCompositePostFx, LightPassRole::kNone);
@@ -6299,7 +6813,7 @@ extern "C" void sub_822D1710(PPCContext& ctx, uint8_t* base) {
 
 extern "C" void sub_821BD0A0(PPCContext& ctx, uint8_t* base) {
   if (!IsNativeMode()) {
-    __imp__sub_821BD0A0(ctx, base);
+    scene_procedures::Execute<0x821BD0A0>(ctx, base);
     return;
   }
 
@@ -6309,9 +6823,10 @@ extern "C" void sub_821BD0A0(PPCContext& ctx, uint8_t* base) {
   ScopedNativeLightingExecution lighting_scope(
       base, 0x821BD0A0, RenderExecutionStage::kRadarMap, LightPassRole::kNone);
   ScopedRenderPhaseMarker phase_scope(device, RenderPhase::kRadarMap, radar_map_section, caller);
-  gta4::aspect::DrawRadarSection(ctx, base, __imp__sub_821BD0A0);
+  gta4::aspect::DrawRadarSection(ctx, base, scene_procedures::Execute<0x821BD0A0>);
 }
 
+namespace scene_phases { void SceneToGBuffer(PPCContext&, uint8_t*); }
 extern "C" void sub_8267D528(PPCContext& ctx, uint8_t* base) {
   if (!IsNativeMode()) {
     __imp__sub_8267D528(ctx, base);
@@ -6325,7 +6840,8 @@ extern "C" void sub_8267D528(PPCContext& ctx, uint8_t* base) {
   ScopedNativeLightingExecution lighting_scope(
       base, 0x8267D528, RenderExecutionStage::kSceneToGBuffer, LightPassRole::kNone);
   ScopedRenderPhaseMarker phase_scope(device, RenderPhase::kSceneToGBuffer, phase_object, caller);
-  __imp__sub_8267D528(ctx, base);
+  if (scene::UsesSceneBackend()) scene_phases::SceneToGBuffer(ctx, base);
+  else __imp__sub_8267D528(ctx, base);
 }
 
 extern "C" void sub_8267D750(PPCContext& ctx, uint8_t* base) {
@@ -6425,7 +6941,7 @@ extern "C" void sub_822072D0(PPCContext& ctx, uint8_t* base) {
       LightSourceKind::kEffectBatch);
   ScopedNativeLocalLightLoop trace(NativeLocalLightLoopKind::kCorona, ctx, base);
   const auto bulb_corona_event = BeginBulbCoronaBatch(base);
-  __imp__sub_822072D0(ctx, base);
+  scene_procedures::Execute<0x822072D0>(ctx, base);
   TraceBulbCoronaBatch(base, "after-original", bulb_corona_event);
 }
 
@@ -6455,14 +6971,14 @@ extern "C" void sub_8234A600(PPCContext& ctx, uint8_t* base) {
       base, 0x8234A600, RenderExecutionStage::kDeferredLighting, LightPassRole::kWaterFx,
       LightSourceKind::kEffectBatch);
   ScopedNativeLocalLightLoop trace(NativeLocalLightLoopKind::kWaterFx, ctx, base);
-  __imp__sub_8234A600(ctx, base);
+  scene_procedures::Execute<0x8234A600>(ctx, base);
 }
 
 extern "C" void sub_824F7328(PPCContext& ctx, uint8_t* base) {
   ScopedNativeLightingExecution lighting_scope(
       base, 0x824F7328, RenderExecutionStage::kDeferredLighting, LightPassRole::kDepthCopy);
   ScopedNativeLocalLightLoop trace(NativeLocalLightLoopKind::kGlobalStencil, ctx, base);
-  __imp__sub_824F7328(ctx, base);
+  scene_procedures::Execute<0x824F7328>(ctx, base);
 }
 
 extern "C" void sub_827A9A20(PPCContext& ctx, uint8_t* base) {
@@ -6586,6 +7102,25 @@ extern "C" void sub_821BC5B0(PPCContext& ctx, uint8_t* base) {
   __imp__sub_821BC5B0(ctx, base);
 }
 
+static void PublishClear(uint8_t*, ClearCommand, const ResolveRectangle&, const gta4::scene_producer::AttachmentState*, AttachmentSource);
+static void ClearGBuffer(PPCContext& ctx, uint8_t* base) {
+  if (!DirectSceneAttachment()) return sub_82A457B0(ctx, base);
+  ClearCommand clear;
+  clear.device = ctx.r3.u32; clear.flags = ctx.r4.u32; clear.stencil = ctx.r8.u32;
+  clear.depth_bits = std::bit_cast<uint64_t>(ctx.f1.f64);
+  for (size_t i = 0; i < std::size(clear.color_bits); ++i)
+    clear.color_bits[i] = LoadU32(base, ctx.r6.u32 + i*sizeof(uint32_t));
+  const auto state = gta4::scene_producer::AttachmentFor(base, clear.device);
+  PublishClear(base,clear,LoadResolveRectangle(base,ctx.r5.u32),&state,AttachmentSource::kRagePass);
+}
+
+#include "gta4_scene_deferred.inc"
+
+extern "C" void sub_824F50F0(PPCContext& ctx, uint8_t* base) {
+  if (scene::UsesSceneBackend()) return scene_deferred::Begin(ctx, base);
+  __imp__sub_824F50F0(ctx, base);
+}
+
 extern "C" void sub_82A3E910(PPCContext& ctx, uint8_t* base) {
   if (!IsNativeMode() || ctx.lr != kDeferredPhaseBeginReturnAddress) {
     __imp__sub_82A3E910(ctx, base);
@@ -6633,6 +7168,19 @@ extern "C" void sub_82A3E910(PPCContext& ctx, uint8_t* base) {
   StoreU32(base, rectangles + 4, saved_rectangle[1]);
   StoreU32(base, rectangles + 8, saved_rectangle[2]);
   StoreU32(base, rectangles + 12, saved_rectangle[3]);
+}
+
+static void CloseTileBatch(PPCContext& ctx, uint8_t* base) {
+  const uint32_t device = ctx.r3.u32;
+  if (!device) return;
+  InvokeGuest(ctx, base, sub_82A3AA08, device, 2);
+  FinalizeNativeResolveBatchState(base, device);
+  if (scene::UsesSceneBackend()) {
+    StoreU32(base, device + 13216, 0);
+    StoreU32(base, device + 13220, 0);
+  }
+  InvokeGuest(ctx, base, sub_82A3BE18, device, 0x820B0314);
+  ctx.r3.u32 = 0;
 }
 
 extern "C" void sub_824F6AF0(PPCContext& ctx, uint8_t* base) {
@@ -6727,21 +7275,21 @@ extern "C" void sub_824F6AF0(PPCContext& ctx, uint8_t* base) {
       deferred_depth_wrapper, deferred_depth_surface, outputs[3], depth_output,
       primary_depth_surface, primary_depth_surface, uint32_t(ctx.lr));
   }
-  SubmitNativeResolve(base, device, 20, &full_rectangle, depth_output, &origin, 0, 0,
+  SubmitNativeResolve(AttachmentSource::kRagePass, base, device, 20, &full_rectangle, depth_output, &origin, 0, 0,
                       clear_color_bits, 0.0, 0, 0, 3, uint32_t(ctx.lr), outputs[3],
                       deferred_depth_wrapper);
   const uint32_t color_output = get_surface(outputs[0]);
-  SubmitNativeResolve(base, device, 16, &full_rectangle, color_output, &origin, 0, 0,
+  SubmitNativeResolve(AttachmentSource::kRagePass, base, device, 16, &full_rectangle, color_output, &origin, 0, 0,
                       clear_color_bits, 0.0, 0, 0, 3, uint32_t(ctx.lr), outputs[0]);
   const uint32_t alias_output = get_surface(alias);
-  SubmitNativeResolve(base, device, 768, &full_rectangle, alias_output, &origin, 0, 0,
+  SubmitNativeResolve(AttachmentSource::kRagePass, base, device, 768, &full_rectangle, alias_output, &origin, 0, 0,
                       clear_color_bits, 0.0, 0, 0, 3, uint32_t(ctx.lr), alias);
   InvokeGuest(ctx, base, sub_824F56F8, outputs[0], alias);
   const uint32_t second_output = get_surface(outputs[1]);
-  SubmitNativeResolve(base, device, 273, &full_rectangle, second_output, &origin, 0, 0,
+  SubmitNativeResolve(AttachmentSource::kRagePass, base, device, 273, &full_rectangle, second_output, &origin, 0, 0,
                       clear_color_bits, 0.0, 0, 0, 3, uint32_t(ctx.lr), outputs[1]);
   const uint32_t third_output = get_surface(outputs[2]);
-  SubmitNativeResolve(base, device, 274, &full_rectangle, third_output, &origin, 0, 0,
+  SubmitNativeResolve(AttachmentSource::kRagePass, base, device, 274, &full_rectangle, third_output, &origin, 0, 0,
                       clear_color_bits, 0.0, 0, 0, 3, uint32_t(ctx.lr), outputs[2]);
 
   DepthSurfaceHandoffCommand depth_handoff{};
@@ -6775,7 +7323,7 @@ extern "C" void sub_824F6AF0(PPCContext& ctx, uint8_t* base) {
   finalizer.r9.u32 = 0;
   finalizer.r10.u32 = 0;
   finalizer.f1.f64 = 1.0;
-  sub_82A3EDA8(finalizer, base);
+  CloseTileBatch(finalizer, base);
   InvokeGuest(ctx, base, sub_824F4E88);
   const PPCContext tail =
       InvokeGuest(ctx, base, sub_822CF200, LoadU32(base, kDeferredPhaseTailGlobal));
@@ -6860,7 +7408,7 @@ extern "C" void sub_82A3CC68(PPCContext& ctx, uint8_t* base) {
     std::fflush(stderr);
   }
 
-  SubmitNativeResolve(base, ctx.r3.u32, ctx.r4.u32, source_rectangle_pointer, ctx.r6.u32,
+  SubmitNativeResolve(AttachmentSource::kDevice, base, ctx.r3.u32, ctx.r4.u32, source_rectangle_pointer, ctx.r6.u32,
                       destination_point_pointer, ctx.r8.u32, ctx.r9.u32, clear_color_pointer,
                       ctx.f1.f64, LoadU32(base, ctx.r1.u32 + 92), LoadU32(base, ctx.r1.u32 + 100),
                       1, uint32_t(ctx.lr), 0);
@@ -6956,7 +7504,7 @@ extern "C" void sub_82A3EDA8(PPCContext& ctx, uint8_t* base) {
         clear_color_pointer = clear_color_bits;
       }
 
-      SubmitNativeResolve(base, device, flags, &source_rectangle, destination_texture,
+      SubmitNativeResolve(AttachmentSource::kDevice, base, device, flags, &source_rectangle, destination_texture,
                           &destination_point, 0, 0, clear_color_pointer, clear_depth, clear_stencil,
                           parameters, 2, uint32_t(ctx.lr), 0);
     }
@@ -6967,10 +7515,8 @@ extern "C" void sub_82A3EDA8(PPCContext& ctx, uint8_t* base) {
         call, device, resolve_count, destination_texture);
   }
 
-  InvokeGuest(ctx, base, sub_82A3AA08, device, 2);
-  FinalizeNativeResolveBatchState(base, device);
-  InvokeGuest(ctx, base, sub_82A3BE18, device, 0x820B0314);
-  ctx.r3.u32 = 0;
+  ctx.r3.u32 = device;
+  CloseTileBatch(ctx, base);
 }
 
 extern "C" void sub_82A3E348(PPCContext& ctx, uint8_t* base) {
@@ -6989,6 +7535,17 @@ extern "C" void sub_82A3E348(PPCContext& ctx, uint8_t* base) {
   }
 
   const uint32_t device = ctx.r3.u32;
+  if (rex::graphics::gta4_native::scene::UsesSceneBackend() && !g_active_native_capture.active && !PhoneCaptureActive() && !TvDetailActive()) {
+    rex::graphics::gta4_native::scene::PrimitiveInput primitive;primitive.source=rex::graphics::gta4_native::scene::PrimitiveInput::Source::kIndexed;
+    primitive.topology=ctx.r4.u32;primitive.base_vertex=ctx.r5.s32;
+    primitive.first=ctx.r6.u32;primitive.count=ctx.r7.u32;
+    primitive.restart=(LoadU32(base,device+10568)&uint32_t(1u<<21))!=0;
+    primitive.restart_index=LoadU32(base,device+10444)&0x00FFFFFF;
+    ConsumeNativeDrawDirtyState(base,device);
+    temporal_host::Draw(base,device);
+    gta4::scene_producer::Draw(base,device,primitive,GetNativeLightingContext());
+    return;
+  }
   DrawIndexedPrimitiveCommand command{};
   command.device = device;
   ApplyDrawLightingContext(command, GetNativeLightingContext());
@@ -7067,76 +7624,151 @@ extern "C" void sub_82A3E348(PPCContext& ctx, uint8_t* base) {
   SubmitNativeCommand(command);
 }
 
-extern "C" void sub_82A457B0(PPCContext& ctx, uint8_t* base) {
-  if (!IsNativeMode()) {
-    __imp__sub_82A457B0(ctx, base);
-    return;
-  }
+#include "gta4_scene_clear.inc"
 
-  const uint32_t device = ctx.r3.u32;
-  uint32_t flags = ctx.r4.u32;
-  const uint32_t rectangle = ctx.r5.u32;
-  const uint32_t color = ctx.r6.u32;
-  if (!device || !rectangle) {
-    return;
-  }
+static void PublishClear(uint8_t* base, ClearCommand command, const ResolveRectangle& rectangle,
+                         const gta4::scene_producer::AttachmentState* state, AttachmentSource source) {
+  const auto device = command.device;
+  if (state ? !state->view || !state->view->depth.handle : !LoadU32(base, device + kDepthStencilOffset))
+    command.flags &= ~uint32_t(0x30);
+  if (!command.flags) return;
+  const auto coordinate = [&](size_t lane, uint32_t offset) {
+    return TruncateViewportCoordinate(std::bit_cast<float>(state ? state->viewport[lane] : LoadU32(base, device + offset)));
+  };
+  const int32_t viewport_x = coordinate(0, 12640);
+  const int32_t viewport_y = coordinate(1, 12644);
+  const int32_t viewport_width = coordinate(2, 12648);
+  const int32_t viewport_height = coordinate(3, 12652);
 
-  if (!LoadU32(base, device + 12448)) {
-    flags &= ~uint32_t(0x30);
-  }
-  if (!flags) {
-    return;
-  }
-
-  const int32_t viewport_x =
-      TruncateViewportCoordinate(std::bit_cast<float>(LoadU32(base, device + 12640)));
-  const int32_t viewport_y =
-      TruncateViewportCoordinate(std::bit_cast<float>(LoadU32(base, device + 12644)));
-  const int32_t viewport_width =
-      TruncateViewportCoordinate(std::bit_cast<float>(LoadU32(base, device + 12648)));
-  const int32_t viewport_height =
-      TruncateViewportCoordinate(std::bit_cast<float>(LoadU32(base, device + 12652)));
-
-  int32_t left = std::max(int32_t(LoadU32(base, rectangle)), viewport_x);
-  int32_t top = std::max(int32_t(LoadU32(base, rectangle + 4)), viewport_y);
-  int32_t right = std::min(int32_t(LoadU32(base, rectangle + 8)),
-                           std::bit_cast<int32_t>(uint32_t(viewport_x) + uint32_t(viewport_width)));
-  int32_t bottom =
-      std::min(int32_t(LoadU32(base, rectangle + 12)),
-               std::bit_cast<int32_t>(uint32_t(viewport_y) + uint32_t(viewport_height)));
-  if (int32_t(LoadU32(base, device + 11848))) {
-    left = std::max(left, int32_t(LoadU32(base, device + 12668)));
-    top = std::max(top, int32_t(LoadU32(base, device + 12672)));
-    right = std::min(right, int32_t(LoadU32(base, device + 12676)));
-    bottom = std::min(bottom, int32_t(LoadU32(base, device + 12680)));
+  int32_t left = std::max(rectangle.left, viewport_x);
+  int32_t top = std::max(rectangle.top, viewport_y);
+  int32_t right = std::min(rectangle.right, int32_t(uint32_t(viewport_x) + uint32_t(viewport_width)));
+  int32_t bottom = std::min(rectangle.bottom, int32_t(uint32_t(viewport_y) + uint32_t(viewport_height)));
+  if (state ? state->scissor_enabled : LoadU32(base, device + 11848) != 0) {
+    left = std::max(left, state ? state->scissor[0] : int32_t(LoadU32(base, device + 12668)));
+    top = std::max(top, state ? state->scissor[1] : int32_t(LoadU32(base, device + 12672)));
+    right = std::min(right, state ? state->scissor[2] : int32_t(LoadU32(base, device + 12676)));
+    bottom = std::min(bottom, state ? state->scissor[3] : int32_t(LoadU32(base, device + 12680)));
   }
   if (right <= left || bottom <= top) {
     return;
   }
 
-  ClearCommand command{};
-  command.device = device;
-  command.flags = flags;
   command.left = left;
   command.top = top;
   command.right = right;
   command.bottom = bottom;
-  if (color) {
-    for (uint32_t index = 0; index < 4; ++index) {
-      command.color_bits[index] = LoadU32(base, color + index * sizeof(uint32_t));
-    }
-  } else {
-    // generated .81:16055 loads 0x82000A34 into every lane; retail is +0.0.
-    std::fill(std::begin(command.color_bits), std::end(command.color_bits),
-              LoadU32(base, kRetailNullClearColorGlobal));
-  }
-  command.depth_bits = std::bit_cast<uint64_t>(ctx.f1.f64);
-  command.stencil = ctx.r8.u32;
-
   command.dirty_state = ConsumeNativeDrawDirtyState(base, device);
-  SubmitNativeCommand(command);
+  SubmitAttachment(command,state,source);
   StoreU8(base, device + 10941, LoadU8(base, device + 10941) | uint8_t(4));
   StoreU64(base, device + 16, LoadU64(base, device + 16) | uint64_t(0x00020000));
+}
+
+static void ClearRagePass(PPCContext& ctx,uint8_t* base,bool rectangular) {
+  const auto request=scene_clear::Read(ctx,base,rectangular);
+  const auto state=gta4::scene_producer::AttachmentFor(base,request.device);
+  if (state.view) {
+    ClearCommand command;
+    command.device=request.device; command.flags=request.flags;
+    command.depth_bits=std::bit_cast<uint64_t>(request.depth); command.stencil=request.stencil;
+    std::copy(request.color.begin(),request.color.end(),command.color_bits);
+    const auto rect=request.rectangle?*request.rectangle:scene_clear::Extent(base,request.device,*state.view);
+    PublishClear(base,command,rect,&state,AttachmentSource::kRagePass);
+  } else REXLOG_ERROR("gta4-scene-source: clear without a published view device={:08X}",request.device);
+  ctx.r3.u64=request.device;
+  ctx.f1.f64=request.depth;
+}
+
+extern "C" void sub_828BF120(PPCContext& ctx,uint8_t* base) {
+  if (DirectSceneAttachment()) ClearRagePass(ctx,base,false);
+  else __imp__sub_828BF120(ctx,base);
+}
+extern "C" void sub_828BF930(PPCContext& ctx,uint8_t* base) {
+  if (DirectSceneAttachment()) ClearRagePass(ctx,base,true);
+  else __imp__sub_828BF930(ctx,base);
+}
+
+extern "C" void sub_82A457B0(PPCContext& ctx, uint8_t* base) {
+  if (!IsNativeMode()) return __imp__sub_82A457B0(ctx,base);
+  const uint32_t device=ctx.r3.u32, rectangle=ctx.r5.u32, color=ctx.r6.u32;
+  if (!device || !rectangle) return;
+  ClearCommand command;
+  command.device=device; command.flags=ctx.r4.u32; command.stencil=ctx.r8.u32;
+  command.depth_bits=std::bit_cast<uint64_t>(ctx.f1.f64);
+  for (size_t i=0;i<std::size(command.color_bits);++i)
+    command.color_bits[i]=LoadU32(base,color ? color+i*sizeof(uint32_t) : kRetailNullClearColorGlobal);
+  const bool direct=DirectSceneAttachment();
+  gta4::scene_producer::AttachmentState state;
+  if(direct) state=gta4::scene_producer::AttachmentFor(base,device);
+  PublishClear(base,command,LoadResolveRectangle(base,rectangle),direct?&state:nullptr,AttachmentSource::kDevice);
+}
+
+// sub_828BF420 (generated gta4_recomp.65.cpp:27837) caps the title at two
+// queued swaps by re-polling sub_82A46D70 (QueryBufferStatus, .81.cpp:19346:
+// status+8 = device+16544 - device+16552) in a tight loop at 0x828BF474-0x828BF488
+// until the value drops below 2. device+16552 (swaps retired) is advanced by the
+// guest interrupt-side swap retirement (sub_82A46098, .81.cpp:17462-17468) and by
+// the Metal scene worker after it consumes a title frame (gta4_metal
+// scene_runtime.mm), both on other threads, so the retail loop busy-spins the
+// render thread. For that loop's re-poll call only (lr 0x828BF480), block in the
+// kernel on the guest word with os_sync_wait_on_address until it changes; both
+// writers wake it. The stores and returned status are those of the unmodified
+// function, and each call is bounded so the retail loop still re-polls.
+namespace {
+constexpr uint32_t kSwapsRetiredOffset = 16552;
+// One wait never outlasts this; a write without a wake costs at most one slice.
+constexpr uint64_t kSwapWaitSliceNs = 1'000'000;
+constexpr auto kSwapWaitCallBound = std::chrono::milliseconds(8);
+
+void WakeSwapRetirementWaiters(uint8_t* base, uint32_t device) {
+  void* word = GuestPointer(base, device + kSwapsRetiredOffset);
+  if (reinterpret_cast<uintptr_t>(word) % sizeof(uint32_t) == 0)
+    os_sync_wake_by_address_all(word, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_NONE);
+}
+
+void WaitForSwapRetirement(uint8_t* base, uint32_t device) {
+  auto* word = reinterpret_cast<uint32_t*>(GuestPointer(base, device + kSwapsRetiredOffset));
+  if (reinterpret_cast<uintptr_t>(word) % sizeof(uint32_t) != 0) {
+    std::this_thread::sleep_for(std::chrono::microseconds(100));
+    return;
+  }
+  const auto deadline = std::chrono::steady_clock::now() + kSwapWaitCallBound;
+  for (;;) {
+    // Sample the raw (big-endian) word once: the kernel compares against
+    // exactly this value, so a write between the check and the wait is never
+    // lost; it just makes the wait return immediately.
+    const uint32_t raw = __atomic_load_n(word, __ATOMIC_ACQUIRE);
+    if (LoadU32(base, device + 16544) - __builtin_bswap32(raw) < 2) return;
+    if (std::chrono::steady_clock::now() >= deadline) return;
+    if (os_sync_wait_on_address_with_timeout(word, raw, sizeof(raw), OS_SYNC_WAIT_ON_ADDRESS_NONE,
+                                             OS_CLOCK_MACH_ABSOLUTE_TIME, kSwapWaitSliceNs) < 0 &&
+        errno != ETIMEDOUT && errno != EINTR)
+      std::this_thread::sleep_for(std::chrono::microseconds(100));  // never degrade to a spin
+  }
+}
+}  // namespace
+
+extern "C" void sub_82A46D70(PPCContext& ctx, uint8_t* base) {
+  if (ctx.lr == 0x828BF480)
+    WaitForSwapRetirement(base, ctx.r3.u32);
+  __imp__sub_82A46D70(ctx, base);
+}
+
+// Guest swap retirement (r3 = device): runs unmodified, then wakes any render
+// thread blocked above on device+16552.
+extern "C" void sub_82A46098(PPCContext& ctx, uint8_t* base) {
+  const uint32_t device = ctx.r3.u32;
+  __imp__sub_82A46098(ctx, base);
+  WakeSwapRetirementWaiters(base, device);
+}
+
+// The command-buffer callback swap retirement (registered by sub_82A46330 at
+// .81.cpp:17936; increments +16552 at .81.cpp:17719-17725) finds its device as
+// *(*0x8200078C) (.81.cpp:17556-17562), not from r3. Wake that device's word.
+extern "C" void sub_82A46198(PPCContext& ctx, uint8_t* base) {
+  __imp__sub_82A46198(ctx, base);
+  if (const uint32_t slot = LoadU32(base, 0x8200078C))
+    if (const uint32_t device = LoadU32(base, slot)) WakeSwapRetirementWaiters(base, device);
 }
 
 extern "C" void sub_82A46DA0(PPCContext& ctx, uint8_t* base) {
@@ -7272,6 +7904,29 @@ extern "C" void sub_827BB138(PPCContext& ctx, uint8_t* base) {
   }
 }
 
+#include "gta4_scene_target_outputs.inc"
+
+extern "C" void sub_82272240(PPCContext& ctx, uint8_t* base) {
+  if (DirectSceneAttachment()) scene_target_outputs::AtlasTile(ctx, base);
+  else __imp__sub_82272240(ctx, base);
+}
+extern "C" void sub_824F6EA8(PPCContext& ctx, uint8_t* base) {
+  if (DirectSceneAttachment()) scene_target_outputs::MipChain(ctx, base);
+  else __imp__sub_824F6EA8(ctx, base);
+}
+extern "C" void sub_828C1228(PPCContext& ctx, uint8_t* base) {
+  if (DirectSceneAttachment()) scene_target_outputs::CloseTiledTargets(ctx, base);
+  else __imp__sub_828C1228(ctx, base);
+}
+extern "C" void sub_828DAD60(PPCContext& ctx, uint8_t* base) {
+  if (DirectSceneAttachment()) scene_target_outputs::RenderTargetMip(ctx, base);
+  else __imp__sub_828DAD60(ctx, base);
+}
+extern "C" void sub_828DB160(PPCContext& ctx, uint8_t* base) {
+  if (DirectSceneAttachment()) scene_target_outputs::RenderTargetBlit(ctx, base);
+  else __imp__sub_828DB160(ctx, base);
+}
+
 extern "C" void sub_828C15C8(PPCContext& ctx, uint8_t* base) {
   if (!IsNativeMode()) {
     __imp__sub_828C15C8(ctx, base);
@@ -7292,7 +7947,8 @@ extern "C" void sub_828C15C8(PPCContext& ctx, uint8_t* base) {
   g_tv_final_resolve_count = 0;
   g_tv_final_sequence = sequence;
 
-  __imp__sub_828C15C8(ctx, base);
+  if (DirectSceneAttachment()) scene_target_outputs::Present(ctx, base);
+  else __imp__sub_828C15C8(ctx, base);
 
   const uint32_t resolve_count = g_tv_final_resolve_count;
   if (watching && ConsumeTvEventTraceBudget()) {
@@ -7449,5 +8105,11 @@ extern "C" void sub_82A467D8(PPCContext& ctx, uint8_t* base) {
 }
 
 #include "gta4_help_trace_hooks.inc"
+#include "gta4_scene_identity.inc"
+#include "gta4_scene_publication.inc"
+#include "gta4_scene_resources.inc"
 #include "gta4_fade_trace_hooks.inc"
 #include "gta4_phone_trace_hooks.inc"
+
+#include "gta4_scene_producer.inc"
+#include "gta4_scene_state_writers.inc"

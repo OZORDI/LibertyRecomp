@@ -7,19 +7,32 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/memory.h>
 #include <rex/graphics/gta4_native/surface_view.h>
+#include <rex/graphics/gta4_native/postfx_resolve.h>
 #include <rex/graphics/pipeline/texture/conversion.h>
 #include <rex/graphics/pipeline/texture/util.h>
 #include "graphics/gta4_metal/renderer.h"
 #include "graphics/gta4_metal/shaders.h"
 #include "graphics/gta4_metal/resources.h"
+#include "graphics/gta4_metal/guest_state.h"
+#include "graphics/gta4_metal/scene_capture.h"
+#include "graphics/gta4_metal/scene_encoder.h"
+#include "graphics/gta4_metal/scene_consumer.h"
+#include "graphics/gta4_metal/scene_renderer.h"
+#include "graphics/gta4_metal/scene_frame.h"
+#include "graphics/gta4_metal/scene_runtime.h"
+#include "graphics/gta4_native/core/geometry.h"
+#include "graphics/gta4_metal/scene_native_pass.h"
+#include "../../glue/rexglue-sdk-main/gta4-recomp/src/gta4_draw_snapshot.h"
 #include "graphics/gta4_native/core/font_atlas.h"
 #include "ui/metal/context.h"
 #include "ui/metal/guest_output_context.h"
@@ -152,6 +165,8 @@ struct Fixture {
     return pixels;
   }
 };
+
+#include "metal_postfx_reduction_cases.inc"
 
 // A load-action clear produces an attachment aspect even when the guest's
 // explicit clear only named the other aspect. Exercise both full and partial
@@ -332,22 +347,209 @@ void Exercise(Fixture& f, uint32_t sample_type, bool tiled) {
 
 #include "metal_resolve_reuse_cases.inc"
 #include "metal_geometry_cases.inc"
-#include "metal_constant_tracking_cases.inc"
+#include "metal_scene_capture_cases.inc"
+#include "metal_scene_retirement_cases.inc"
+#include "metal_scene_scheduler_cases.inc"
+#include "metal_scene_frame_cases.inc"
+#include "metal_scene_ordered_input_cases.inc"
+#include "metal_scene_constant_cases.inc"
+#include "metal_reviewed_draw_cases.inc"
 #include "metal_font_draw_cases.inc"
 #include "metal_hybrid_aa_cases.inc"
 #include "metal_optimization_cases.inc"
 #include "metal_resolve_clear_dependency_cases.inc"
 }
 
+namespace {
+void ExerciseDrawableRuns(Fixture& f, const std::filesystem::path& shaders, bool deferred = false) {
+  ConfigureGeometryFixture(f);
+  const auto surface = f.Surface(false, 0);
+  f.Bind(surface, {});
+  const std::array quad{GeometryCorner(-1, 1), GeometryCorner(1, 1), GeometryCorner(1, -1), GeometryCorner(-1, -1)};
+  const uint32_t topology = uint32_t(xenos::PrimitiveType::kQuadList);
+  const std::array<float,4> first{1,0,1,1}, second{0,1,1,1};
+  auto expected = [&](const auto& color) {
+    const auto target = f.MakeTexture(false, false, xenos::Endian::k8in32);
+    f.Clear(1, {}, 0, 0);
+    SubmitGeometry(f, quad, topology, color);
+    f.Submit(f.ResolveRequest(surface, target, false));
+    return f.Read(target);
+  };
+  const auto first_pixels = expected(first), second_pixels = expected(second);
+  Check(first_pixels != second_pixels, "Drawable fixture material versions are indistinguishable");
+  const auto a = f.MakeTexture(false, false, xenos::Endian::k8in32);
+  const auto b = f.MakeTexture(false, false, xenos::Endian::k8in32);
+  SceneRuntime runtime(f.context, &f.memory, f.renderer);
+  Check(runtime.Initialize(f.error, shaders.string()), "Drawable worker initialization: " + f.error);
+  for (auto stage : {ShaderStage::kVertex, ShaderStage::kPixel}) {
+    RegisterShaderCommand command{};
+    command.shader = command.hash = stage == ShaderStage::kVertex ? 1 : 2;
+    command.stage = stage;
+    Check(runtime.Operation(Bytes(command), f.error), "Drawable shader publication: " + f.error);
+  }
+  auto layout = std::make_shared<scene::LayoutInput>();
+  const auto declaration = GeometryFixtureLayout(f.arena);
+  layout->handle = declaration.declaration; layout->count = declaration.element_count;
+  std::copy_n(declaration.elements, layout->count, layout->elements.begin());
+  const auto guest = f.guest.Read(f.arena, kGuestDeviceSize);
+  scene::Input input;
+  auto view = std::make_shared<scene::ViewInput>();
+  view->colors[0] = surface;
+  input.device = f.arena; input.view = view; input.geometry.layout = layout;
+  input.context.model = 2;
+  if (!deferred)
+    input.drawable_instance = std::make_shared<const scene::DrawableInstance>(scene::DrawableInstance{17,1,3,4,5});
+  input.material.raster = core::DecodeFixedState(guest);
+  input.material.vertex_program = 1; input.material.pixel_program = 2;
+  input.material.vertex_constants = guest.subspan(0x780,0x1000);
+  input.material.pixel_constants = guest.subspan(0x1780,0xE00);
+  input.primitive.source = scene::PrimitiveInput::Source::kInline;
+  input.primitive.topology = topology; input.primitive.count = quad.size();
+  input.primitive.inline_stride = sizeof(GeometryVertex);
+  input.primitive.inline_vertices = f.guest.Read(f.arena + 32768, sizeof(quad));
+  const auto budget = std::make_shared<scene::Budget>(65536);
+  const auto capture = [&](const auto& color) {
+    for (size_t i = 0; i < color.size(); ++i)
+      f.Word(f.arena + 0x1780 + i * sizeof(float), std::bit_cast<uint32_t>(color[i]));
+    if (deferred) {
+      const auto publish = [&](std::span<const uint8_t> bytes) {
+        std::vector<uint8_t> host(bytes.size());
+        core::CopyGuestWordsToHost(host.data(), bytes.data(), bytes.size());
+        return scene::CopyBytes(budget, host);
+      };
+      input.material.vertex_version = publish(guest.subspan(0x780,0x1000));
+      input.material.pixel_version = publish(guest.subspan(0x1780,0xE00));
+      input.material.vertex_constants = input.material.vertex_version->values;
+      input.material.pixel_constants = input.material.pixel_version->values;
+      input.material.host_constants = true;
+      input.command = scene::executing_command;
+      input.context = {};
+    }
+    Check(runtime.Capture(input, f.error), "Drawable material capture: " + f.error);
+  };
+  // The producer has already selected these attachments. Invalidate the
+  // device binding before submission and verify that queued passes still use
+  // the published surfaces, including a clear with no following geometry.
+  const auto cleared = f.MakeTexture(false, false, xenos::Endian::k8in32);
+  const auto expected_clear = f.MakeTexture(false, false, xenos::Endian::k8in32);
+  f.Clear(1, first, 0, 0);
+  f.Submit(f.ResolveRequest(surface, expected_clear, false));
+  const auto clear_pixels = f.Read(expected_clear);
+  f.Clear(1, second, 0, 0);
+  f.Word(f.arena + 12432, 0);
+  const auto resolve = [&](const auto& target) {
+    scene::AttachmentPass pass;
+    pass.view = view;
+    pass.command = scene::executing_command;
+    pass.action = f.ResolveRequest(surface, target, false);
+    Check(runtime.Attachment(pass, f.error), "Scene resolve publication: " + f.error);
+  };
+  ClearCommand clear{};
+  clear.device = f.arena; clear.flags = 1; clear.right = clear.bottom = 16;
+  for (size_t i = 0; i < first.size(); ++i) clear.color_bits[i] = std::bit_cast<uint32_t>(first[i]);
+  {
+    scene::AttachmentPass pass;
+    pass.view = view; pass.action = clear;
+    Check(runtime.Attachment(pass, f.error), "Scene clear publication: " + f.error);
+    resolve(cleared);
+  }
+  {
+    scene::DeferredCommandScope outer(1,2,3,4,5,6);
+    capture(first); capture(first);
+    resolve(a);
+    if (deferred) {
+      scene::DeferredCommandScope nested(1,2,3,4,5,6);
+      capture(first);
+    }
+    capture(second);
+    resolve(b);
+  }
+  input.material = {};
+  f.Word(f.arena + 32768, 0);
+  f.Word(f.arena + 0x1780 + sizeof(float), 0);
+  Check(runtime.Finish(f.error), "Drawable execution: " + f.error);
+  const auto stats = runtime.statistics();
+  if (deferred) {
+    Check(stats.command_runs == 3 && stats.command_meshes == 4 && !stats.drawable_runs,
+          "Resolve and nested execution must split command runs");
+  } else {
+    Check(stats.drawable_runs == 2 && stats.grouped_meshes == 3,
+          "Resolve did not split a drawable into two owned runs");
+  }
+  Check(f.Read(cleared) == clear_pixels, "Clear and resolve lost the scene attachment");
+  Check(!stats.missing_source_reads, "Unowned memory used during execution");
+  Check(f.Read(a) == first_pixels && f.Read(b) == second_pixels, "Drawable order or mutable source survived incorrectly");
+}
+void RunSceneTests(memory::Memory& memory,const std::shared_ptr<ui::metal::MetalContext>& context,
+    const std::filesystem::path& shaders) {
+  Check(cvar::SetFlagByName("gta4_native_anti_aliasing","off"),"Scene AA selection failed");
+  // The packet, graph and scheduler contract cases inspect owned scene
+  // records: run them on the owned path. The drawable pixel contract runs on
+  // both the owned and the (default) lean record path below.
+  Check(cvar::SetFlagByName("gta4_level1_lean_draws","false"),"Owned scene path selection failed");
+  std::shared_ptr<const scene::Packet> retained; std::vector<uint8_t> expected;
+  { Fixture fixture(memory,context,shaders); retained=scene_test::Exercise(fixture,expected); }
+  Check(!scene_test::BufferBytes(retained->streams[0].resource).empty(),
+      "Packet lost geometry after guest heap and renderer destruction");
+  scene_test::ReplayOwned(*retained,context,expected);
+  const auto budget=retained->charge->owner; retained.reset();
+  Check(budget->live()==0,"Final retained scene leaked owned memory");
+  { Fixture fixture(memory,context,shaders); scene_test::Exhausted(fixture); }
+  { Fixture fixture(memory,context,shaders); scene_test::CompletedRetirement(fixture); }
+  { Fixture fixture(memory,context,shaders); scene_test::ProductionOwnership(fixture); }
+  { Fixture fixture(memory,context,shaders); scene_test::ReferenceAdmissionAndResidency(fixture); }
+  { Fixture fixture(memory,context,shaders); scene_test::PrepaidRetirementAtFullQuota(fixture); }
+  { Fixture fixture(memory,context,shaders); scene_test::SharedRetirementTransactions(fixture); }
+  { Fixture fixture(memory,context,shaders); scene_test::CompletionPressureProgress(fixture); }
+  { Fixture fixture(memory,context,shaders); scene_test::MaterialPoseGpuInputs(fixture); }
+  { Fixture fixture(memory,context,shaders); scene_test::SharedMaterialArgumentTables(fixture); }
+  { Fixture fixture(memory,context,shaders); scene_test::WholeFrameRecordAdmission(fixture); }
+  scene_test::OrderedInputs(context);
+  scene_test::IndependentFramePublication(context);
+  { Fixture fixture(memory,context,shaders); ExerciseDrawableRuns(fixture,shaders); }
+  { Fixture fixture(memory,context,shaders); ExerciseDrawableRuns(fixture,shaders,true); }
+  Check(cvar::SetFlagByName("gta4_level1_lean_draws","true"),"Lean scene path selection failed");
+  { Fixture fixture(memory,context,shaders); ExerciseDrawableRuns(fixture,shaders); }
+  { Fixture fixture(memory,context,shaders); ExerciseDrawableRuns(fixture,shaders,true); }
+  std::printf("scene_lean_drawable_runs=passed\n");
+  Check(cvar::SetFlagByName("gta4_level1_lean_draws","false"),"Owned scene path selection failed");
+  std::vector<std::vector<uint32_t>> images;
+  { Fixture fixture(memory,context,shaders); images=scene_test::Scheduling(fixture); }
+  // Captured on the same GPU from the old immediate renderer before removal.
+  // Cross-build comparisons are opt-in; normal cases also check analytical pixels.
+  if (const char* path=std::getenv("LIBERTY_SCENE_TEST_REFERENCE")) {
+    std::ifstream file(path,std::ios::binary); uint64_t count=0;
+    file.read(reinterpret_cast<char*>(&count),sizeof(count));
+    Check(bool(file) && count==images.size(),"Invalid pre-migration image reference");
+    for(const auto& image:images) {
+      uint64_t size=0; file.read(reinterpret_cast<char*>(&size),sizeof(size));
+      Check(bool(file) && size==image.size(),"Pre-migration image dimensions changed");
+      std::vector<uint32_t> reference(size);
+      file.read(reinterpret_cast<char*>(reference.data()),reference.size()*sizeof(uint32_t));
+      Check(bool(file) && reference==image,"Scene-only output differs from the removed immediate renderer");
+    }
+    Check(file.peek()==std::char_traits<char>::eof(),"Pre-migration reference has unexpected trailing data");
+    std::printf("scene_pre_migration_image_parity=passed images=%zu bit_identical=true\n",images.size());
+  }
+}
+}  // namespace
+
 int main(int argc, char** argv) {
   @autoreleasepool {
     try {
-      Check(argc == 3 || argc == 4, "usage: rex-metal-renderer-test shader-directory passes.metallib [geometry-fixture-directory]");
+      const bool scene_only=argc==5 && std::string(argv[4])=="--scene-only";
+      Check(argc==3 || argc==4 || scene_only,
+          "usage: rex-metal-renderer-test shader-directory passes.metallib [geometry-fixture-directory [--scene-only]]");
       InitLogging(); memory::Memory memory; Check(memory.Initialize(), "Guest address reservation failed");
       std::string error; auto context = ui::metal::MetalContext::Create(error); Check(bool(context), error);
       NSError* native_error = nil;
       context->pass_library = [context->device newLibraryWithURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:argv[2]]] error:&native_error];
       Check(context->pass_library != nil, ui::metal::MetalError(native_error, "Pass library load failed"));
+      if(scene_only) {
+        RunSceneTests(memory,context,argv[3]);
+        std::printf("metal_scene_contracts=passed checks=%zu device=%s\n",checks,context->device.name.UTF8String);
+        return 0;
+      }
       {
         ShaderCache overrides(context, "override_shader_archive");
         const auto archive = (std::filesystem::path(argv[1]) / "override_shader_archive.bin").string();
@@ -364,6 +566,12 @@ int main(int argc, char** argv) {
         Check(cvar::SetFlagByName("gta4_native_anti_aliasing", samples == 0 ? "off" : samples == 1 ? "msaa2x" : "msaa4x"), "AA test selection failed");
         Fixture fixture(memory, context, argv[1]); ExerciseInitialization(fixture, samples, tiled); Exercise(fixture, samples, tiled); ExerciseResolveReuse(fixture, samples, tiled);
       }
+      for (bool tiled : {false, true}) for (bool odd : {false, true}) {
+        Fixture fixture(memory, context, argv[1]); ExercisePostFxReduction(fixture,tiled,odd);
+      }
+      for (bool rgba : {false, true}) for (bool scaled : {false, true}) {
+        Fixture fixture(memory, context, argv[1]); ExercisePostFxFloatingReduction(fixture,rgba,scaled);
+      }
       for (bool tiled : {false, true}) {
         Fixture fixture(memory, context, argv[1]); ExerciseColorViews(fixture, tiled);
         ExerciseReflectionInitialization(fixture, tiled);
@@ -379,8 +587,9 @@ int main(int argc, char** argv) {
       }
       if (argc == 4) {
         Check(cvar::SetFlagByName("gta4_native_anti_aliasing", "off"), "Geometry AA selection failed");
-        Check(cvar::SetFlagByName("gta4_metal_audit_guest_constants", "true"), "Constant audit selection failed");
-        { Fixture fixture(memory, context, argv[3]); ExerciseConstantTracking(fixture); }
+        RunSceneTests(memory,context,argv[3]);
+        { Fixture fixture(memory, context, argv[3]); ExerciseOwnedConstantVersions(fixture); }
+        { Fixture fixture(memory,context,argv[3]);ExerciseReviewedDraws(fixture); }
         for (bool scaled : {false, true}) {
           Fixture fixture(memory, context, argv[3]); ExerciseGeometryDraws(fixture, scaled);
         }

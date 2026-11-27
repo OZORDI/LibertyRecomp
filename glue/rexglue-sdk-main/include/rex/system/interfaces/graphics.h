@@ -26,6 +26,8 @@ class GraphicsProvider;
 class Presenter;
 class WindowedAppContext;
 }  // namespace rex::ui
+namespace rex::graphics::gta4_native::scene { struct Input; struct AttachmentPass; }
+
 namespace rex::system {
 class KernelState;
 }
@@ -79,6 +81,17 @@ class IGraphicsSystem {
     (void)title_id;
     return 0;
   }
+  // The active backend, not a frontend preference, declares scene ownership.
+  // This is a capability query; it does not enter a renderer lock or submit GPU work.
+  virtual uint32_t GetTitleSceneAbi(uint32_t title_id) const {
+    (void)title_id;
+    return 0;
+  }
+  // Synchronous scene-source capture. The producer supplies resolved material,
+  // geometry and view inputs; the backend owns everything retained on return.
+  virtual bool SubmitTitleScene(uint32_t title_id,
+      const graphics::gta4_native::scene::Input& input) { return false; }
+
   virtual bool SubmitTitleCommand(uint32_t title_id, uint32_t abi_version, const void* command,
                                   size_t command_size) {
     (void)title_id;
@@ -119,6 +132,8 @@ class IGraphicsSystem {
   }
 
   virtual void Shutdown() = 0;
+  virtual bool SubmitTitleAttachmentPass(uint32_t title_id,
+      const graphics::gta4_native::scene::AttachmentPass& pass) { return false; }
 };
 
 }  // namespace rex::system

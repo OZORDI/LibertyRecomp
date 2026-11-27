@@ -16,9 +16,14 @@ struct Inputs {
   // R32Float at input resolution and registered to the jittered scene. -1 is
   // invalid, including unsupported nonstandard depth viewports. MetalFX ignores it.
   id<MTLTexture> previous_depth = nil;
-  // Optional GPU-produced 1x1 R16Float MetalFX exposure. Scalar Frame::exposure
-  // remains the fallback for callers without a title exposure texture.
+  // Optional GPU-produced 1x1 R16Float exposure. MetalFX consumes it directly;
+  // native TAA uses it to weight samples by their displayed contribution.
+  // Scalar Frame::exposure remains the MetalFX fallback.
   id<MTLTexture> exposure = nil;
+  // Optional R8Unorm motion quality at input resolution: 0 exact object or
+  // infinite-environment motion, 0.5 camera-only estimate, 1 no correspondence.
+  // Native TAA tightens rejection for estimates; frame generation rejects them.
+  id<MTLTexture> quality = nil;
 };
 // Keep the lease through the LAST consumer submission. Holding it prevents
 // output-slot recycling; KeepUntilCompleted transfers this duty to a command.

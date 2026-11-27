@@ -84,6 +84,7 @@
 #include "temporal/command_capture.h"
 #include "temporal/fsr_vulkan.h"
 #include "temporal/dlss_upscaler.h"
+#include "temporal/xess_upscaler.h"
 #include "temporal/geometry_history.h"
 #include "temporal/shader_archive.h"
 #include "temporal/shader_contract.h"
@@ -1973,6 +1974,7 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
   std::mutex temporal_provider_mutex_;
   temporal::FsrUpscalerVulkan fsr_upscaler_;
   temporal::DlssUpscaler dlss_upscaler_;
+  temporal::XessUpscaler xess_upscaler_;
   temporal::GeometryHistory temporal_geometry_history_;
   temporal::ShaderArchive temporal_shader_archive_;
   std::map<std::tuple<uint64_t, uint32_t, bool, bool>, VkShaderModule> temporal_shader_modules_;

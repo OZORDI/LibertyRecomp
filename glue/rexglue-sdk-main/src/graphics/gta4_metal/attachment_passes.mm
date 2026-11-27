@@ -1,3 +1,5 @@
+#include "hot_cvars.h"
+#include "scene_native_pass.h"
 #include "renderer_state.h"
 #include "pass_contracts.h"
 
@@ -60,7 +62,7 @@ bool Renderer::State::ClearSurface(const std::shared_ptr<SurfaceResource>& surfa
   if (!Begin(error)) return false;
   EndRender();
   const bool full = rectangle.full(uint32_t(image.width), uint32_t(image.height));
-  if (full && rex::cvar::Query<bool>("gta4_metal_fold_full_clears")) {
+  if (full && g_hot_cvars.fold_full_clears.load(std::memory_order_relaxed)) {
     if (!surface->pending_clear.aspects) {
       if (pending_clears.size() >= 64 && !MaterializePendingClears(error)) return false;
       pending_clears.push_back(surface);
@@ -109,20 +111,19 @@ bool Renderer::State::ClearSurface(const std::shared_ptr<SurfaceResource>& surfa
         MTLClearColorMake(0, 0, 0, 0);
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
   }
-  auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
-  if (!encoder) { error = "Native attachment clear encoder creation failed"; return false; }
-  encoder.label = full ? @"Liberty attachment load clear" : @"Liberty partial attachment clear";
+  NativeRenderPass work(pass,SceneWorkKind::kClear);
+  work.label = full ? @"Liberty attachment load clear" : @"Liberty partial attachment clear";
   if (!full) {
-    [encoder setRenderPipelineState:pipeline];
-    [encoder setDepthStencilState:depth_state];
-    [encoder setStencilReferenceValue:stencil & 255u];
-    [encoder setViewport:MTLViewport{0, 0, double(image.width), double(image.height), 0, 1}];
-    [encoder setScissorRect:MTLScissorRect{rectangle.x, rectangle.y, rectangle.width, rectangle.height}];
-    if (surface->depth) [encoder setFragmentBytes:&depth length:sizeof(depth) atIndex:0];
-    else [encoder setFragmentBytes:color.data() length:sizeof(color) atIndex:0];
-    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    work.pipeline = pipeline;
+    work.depth = depth_state;
+    work.stencil = stencil & 255u;
+    work.viewport = MTLViewport{0, 0, double(image.width), double(image.height), 0, 1};
+    work.scissor = MTLScissorRect{rectangle.x, rectangle.y, rectangle.width, rectangle.height};
+    if (surface->depth) work.fragment.BytesAt(&depth,sizeof(depth),0);
+    else work.fragment.BytesAt(color.data(),sizeof(color),0);
+    work.primitive=MTLPrimitiveTypeTriangle;work.first=0;work.count=3;
   }
-  [encoder endEncoding];
+  if (!work.Submit(commands,error)) return false;
   surface->initialized = true;
   // Track writes performed by load actions as well as the explicit clear.
   // A first depth-only clear also initializes stencil (and conversely); its
@@ -144,7 +145,7 @@ void Renderer::State::ConsumePendingClear(const std::shared_ptr<SurfaceResource>
 }
 
 bool Renderer::State::MaterializePendingClears(std::string& error, const SurfaceResource* only) {
-  if (only && !rex::cvar::Query<bool>("gta4_metal_defer_unrelated_clears")) only = nullptr;
+  if (only && !g_hot_cvars.defer_unrelated_clears.load(std::memory_order_relaxed)) only = nullptr;
   // A resolve reads one selected producer image. Unrelated clears can still be
   // consumed by a later render pass's load action, avoiding a clear/store/load
   // round trip. Match the actual image, including another surface wrapper for
@@ -175,10 +176,9 @@ bool Renderer::State::MaterializePendingClears(std::string& error, const Surface
       attachment.storeAction = MTLStoreActionStore;
       attachment.clearColor = MTLClearColorMake(value.color[0], value.color[1], value.color[2], value.color[3]);
     }
-    auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
-    if (!encoder) { error = "Pending clear materialization failed"; return false; }
-    encoder.label = @"Liberty materialize pending clear";
-    [encoder endEncoding];
+    NativeRenderPass work(pass,SceneWorkKind::kClear);
+    work.label = @"Liberty materialize pending clear";
+    if (!work.Submit(commands,error)) return false;
     surface->pending_clear = {};
     ++clear_materializations;
   }
@@ -189,10 +189,17 @@ bool Renderer::State::MaterializePendingClears(std::string& error, const Surface
 bool Renderer::State::Clear(const gta4_native::ClearCommand& clear, std::string& error) {
   diagnostic_point="clear";
   if (clear.flags & ~0x3Fu) { error = "Unknown attachment clear flags"; return false; }
-  const auto guest = memory.Read(clear.device, gta4_native::kGuestDeviceSize);
-  if (guest.empty() || !Begin(error)) { if (error.empty()) error = "Unmapped clear device"; return false; }
+  if(!Begin(error))return false;
   Targets target;
-  if (!CaptureTargets(guest, clear.flags & 15u, (clear.flags & 0x30u) != 0, target, error)) return false;
+  scene::ViewInput view;
+  if(operation_view)view=*operation_view;
+  else {
+    const auto guest=memory.Read(clear.device,gta4_native::kGuestDeviceSize);
+    if(guest.empty()){error="Clear has no captured output view";return false;}
+    for(size_t i=0;i<view.colors.size();++i)view.colors[i]=memory.Surface(GuestWord(guest,12432+i*sizeof(uint32_t)));
+    view.depth=memory.Surface(GuestWord(guest,12448));
+  }
+  if (!CaptureTargets(view, clear.flags & 15u, (clear.flags & 0x30u) != 0, target, error)) return false;
   std::array<float, 4> color{};
   for (size_t i = 0; i < color.size(); ++i) color[i] = std::bit_cast<float>(clear.color_bits[i]);
   const float depth = float(std::bit_cast<double>(clear.depth_bits));
@@ -219,13 +226,10 @@ bool Renderer::State::CopyColor(id<MTLTexture> source, id<MTLTexture> destinatio
   if (!Begin(error)) return false;
   EndRender();
   if (source.pixelFormat == destination.pixelFormat && source.width == destination.width && source.height == destination.height) {
-    auto blit = [commands blitCommandEncoder];
-    if (!blit) { error = "Color copy encoder creation failed"; return false; }
-    blit.label = @"Liberty exact color copy";
-    [blit copyFromTexture:source sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
-        sourceSize:MTLSizeMake(source.width, source.height, 1) toTexture:destination
-        destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
-    [blit endEncoding]; return true;
+    NativeBlitPass work(SceneWorkKind::kResolve);
+    work.label = @"Liberty exact color copy";
+    work.CopyTexture(source,0,0,MTLOriginMake(0, 0, 0),MTLSizeMake(source.width, source.height, 1),destination,0,0,MTLOriginMake(0, 0, 0));
+    if (!work.Submit(commands,error)) return false; return true;
   }
   auto pipeline = Utility("liberty_resolve_convert_ps", destination.pixelFormat, MTLPixelFormatInvalid, 1, error);
   if (!pipeline) return false;
@@ -238,15 +242,14 @@ bool Renderer::State::CopyColor(id<MTLTexture> source, id<MTLTexture> destinatio
   pass.colorAttachments[0].texture = destination;
   pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
   pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-  auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
-  if (!encoder) { error = "Color conversion encoder creation failed"; return false; }
-  encoder.label = @"Liberty color conversion";
-  [encoder setRenderPipelineState:pipeline];
-  [encoder setViewport:MTLViewport{0, 0, double(destination.width), double(destination.height), 0, 1}];
-  [encoder setFragmentTexture:source atIndex:0];
-  [encoder setFragmentSamplerState:fallback_sampler atIndex:0];
-  [encoder setFragmentBytes:&constants length:sizeof(constants) atIndex:0];
-  [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-  [encoder endEncoding]; return true;
+  NativeRenderPass work(pass,SceneWorkKind::kClear);
+  work.label = @"Liberty color conversion";
+  work.pipeline = pipeline;
+  work.viewport = MTLViewport{0, 0, double(destination.width), double(destination.height), 0, 1};
+  work.fragment.TextureAt(source,0);
+  work.fragment.SamplerAt(fallback_sampler,0);
+  work.fragment.BytesAt(&constants,sizeof(constants),0);
+  work.primitive=MTLPrimitiveTypeTriangle;work.first=0;work.count=3;
+  if (!work.Submit(commands,error)) return false; return true;
 }
 }  // namespace rex::graphics::gta4_metal
