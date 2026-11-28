@@ -122,9 +122,13 @@ REXCVAR_DEFINE_UINT32(gta4_shadow_map_base_size, 512, "GTA IV/Graphics/Shadows",
                       "Base shadow-map size (512 creates a 4096x4096 point-shadow cache)")
     .range(256, 1024)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
-REXCVAR_DEFINE_DOUBLE(gta4_shadow_distance_scale, 2.0, "GTA IV/Graphics/Shadows",
-                      "Multiplier applied to GTA IV's directional shadow range")
-    .range(1.0, 4.0)
+// Capped at 1.0: larger values move the sun's shadow camera beyond the 256 m
+// distance that the retail shadow receivers (e.g. deferred_lighting ps0) hard-code
+// in their fade, which fades every sun shadow out.
+REXCVAR_DEFINE_DOUBLE(gta4_shadow_distance_scale, 1.0, "GTA IV/Graphics/Shadows",
+                      "Multiplier applied to GTA IV's directional shadow range "
+                      "(capped at 1.0; larger values remove sun shadows)")
+    .range(1.0, 1.0)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_STRING(gta4_reflection_resolution, "1080p", "GTA IV/Graphics/Reflections",
                       "Reflection resolution preset: original, 1080p, or full")

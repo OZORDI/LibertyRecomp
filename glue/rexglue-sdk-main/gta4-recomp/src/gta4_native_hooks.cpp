@@ -2559,7 +2559,8 @@ SupersampledExtent GetNativePrimaryPhysicalExtent(uint32_t logical_width, uint32
 }
 
 void ApplyShadowDistanceScale(uint8_t* base) {
-  const double configured_scale = REXCVAR_GET(gta4_shadow_distance_scale);
+  // Saved configs may hold a larger value; the receiver fade only works at 1.0.
+  const double configured_scale = std::min(REXCVAR_GET(gta4_shadow_distance_scale), 1.0);
   static std::mutex shadow_range_mutex;
   static bool originals_captured = false;
   static std::array<float, kNativeShadowContextCount> original_ranges{};
