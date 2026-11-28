@@ -13,5 +13,7 @@ struct HotCvars {
   std::atomic<bool> exchange_resolve_clear{true};
 };
 inline HotCvars g_hot_cvars;
+// gta4_shadow_softness, refreshed with the other hot cvars (renderer.mm).
+extern std::atomic<float> g_shadow_softness;
 void RefreshHotCvars();  // Defined in renderer.mm next to the cvar definitions.
 }  // namespace rex::graphics::gta4_metal

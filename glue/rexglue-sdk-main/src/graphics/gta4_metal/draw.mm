@@ -25,6 +25,15 @@
 
 namespace rex::graphics::gta4_metal {
 namespace {
+// The retail receivers' PCF radii are shadow-map UV offsets sized for the
+// 1280-texel SHADOW_MAP_DIR (5 x the stock 256 base). Keep their footprint in
+// texels on larger maps, then apply the softness multiplier.
+float SunShadowKernelScale(uint32_t sun_shadow_map_width) {
+  constexpr double kRetailSunShadowMapWidth = 1280.0;
+  if (!sun_shadow_map_width) return 0.0f;
+  const double softness = g_shadow_softness.load(std::memory_order_relaxed);
+  return float(softness * kRetailSunShadowMapWidth / double(sun_shadow_map_width));
+}
 template<class T> T ReadCommand(std::span<const std::byte> bytes) {
   T result{}; std::memcpy(&result,bytes.data(),sizeof(result)); return result;
 }
@@ -673,6 +682,7 @@ bool Renderer::State::CaptureSceneInput(const scene::Input& input,std::string& e
     const float scale = reference / std::min(reference, environment.time_step_seconds);
     if (std::isfinite(scale) && scale >= 1.0f) shared.motion_blur_time_scale = scale;
   }
+  shared.sun_shadow_kernel_scale = SunShadowKernelScale(sun_shadow_map_width);
   temporal::DrawParameters temporal_parameters{};
   temporal_parameters.input_extent={float(targets.width),float(targets.height)};
   if(targets.temporal_jitter)temporal_parameters.jitter_clip={2*temporal.metadata.jitter[0]/targets.width,-2*temporal.metadata.jitter[1]/targets.height};

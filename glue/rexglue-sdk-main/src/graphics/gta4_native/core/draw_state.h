@@ -103,7 +103,10 @@ struct SharedConstants {
   float motion_blur_time_scale = 1.0f;
   // Set per draw only after the Vulkan or Metal split pass succeeds.
   float split_postfx_applied = 0.0f;
-  float motion_blur_padding[2]{};
+  // Multiplies the retail sun-shadow PCF tap radii in stock receivers
+  // (tools/metal/shader_archive.py reads byte 0x258). Zero keeps retail radii.
+  float sun_shadow_kernel_scale = 0.0f;
+  float motion_blur_padding = 0.0f;
   // Fusion-compatible exponential-height fog parameters followed by the
   // camera, projection scale, and guest row-major inverse-view matrix. Shader overrides use
   // the validity mask before consuming any captured guest state.
@@ -136,6 +139,7 @@ static_assert(offsetof(SharedConstants, alpha_threshold) == 0x244);
 static_assert(offsetof(SharedConstants, conditional_survey_index) == 0x248);
 static_assert(offsetof(SharedConstants, conditional_rendering_index) == 0x24C);
 static_assert(offsetof(SharedConstants, motion_blur_time_scale) == 0x250);
+static_assert(offsetof(SharedConstants, sun_shadow_kernel_scale) == 0x258);
 static_assert(offsetof(SharedConstants, fog_parameters) == 0x260);
 static_assert(offsetof(SharedConstants, camera_position) == 0x270);
 static_assert(offsetof(SharedConstants, view_inverse_matrix) == 0x280);

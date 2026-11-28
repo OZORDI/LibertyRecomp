@@ -130,6 +130,12 @@ REXCVAR_DEFINE_DOUBLE(gta4_shadow_distance_scale, 1.0, "GTA IV/Graphics/Shadows"
                       "(capped at 1.0; larger values remove sun shadows)")
     .range(1.0, 1.0)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+// Read by the Metal renderer, which scales the retail receivers' PCF tap radii
+// (authored for the 1280-texel retail map) by softness * 1280 / map width.
+REXCVAR_DEFINE_DOUBLE(gta4_shadow_softness, 1.0, "GTA IV/Graphics/Shadows",
+                      "Sun-shadow edge softness in shadow-map texels: 1.0 keeps the retail filter "
+                      "width in texels, so larger shadow maps give sharper edges; higher values soften")
+    .range(0.25, 8.0);
 REXCVAR_DEFINE_STRING(gta4_reflection_resolution, "1080p", "GTA IV/Graphics/Reflections",
                       "Reflection resolution preset: original, 1080p, or full")
     .allowed({"original", "1080p", "full"})

@@ -32,7 +32,12 @@ extern "C" __attribute__((visibility("default"))) int rex_gta4_metal_capture_sta
   g_metal_capture_requested.store(true, std::memory_order_release); return 1;
 }
 namespace rex::graphics::gta4_metal {
+std::atomic<float> g_shadow_softness{1.0f};
 void RefreshHotCvars() {
+  // Defined by the title (gta4_app.cpp) with the other shadow settings.
+  const double softness = rex::cvar::Query<double>("gta4_shadow_softness");
+  g_shadow_softness.store(std::isfinite(softness) && softness > 0.0 ? float(softness) : 1.0f,
+                          std::memory_order_relaxed);
   auto& h = g_hot_cvars;
   h.prepare_textures.store(rex::cvar::Query<bool>("gta4_metal_prepare_textures"), std::memory_order_relaxed);
   h.fold_full_clears.store(rex::cvar::Query<bool>("gta4_metal_fold_full_clears"), std::memory_order_relaxed);
@@ -543,9 +548,14 @@ bool Renderer::SubmitImpl(std::span<const std::byte> bytes,std::string& error) {
         s.scene_resource_tracking.Forget(c.resource);
         s.resources.Release(c.resource); s.shaders.erase(c.resource); s.declarations.erase(c.resource); return true;
       }
-      case CommandType::kRegisterVirtualResource:
-        if(!s.resources.RegisterVirtual(Command<RegisterVirtualResourceCommand>(bytes))) {error="Invalid virtual resource registration"; return false;}
+      case CommandType::kRegisterVirtualResource: {
+        const auto c=Command<RegisterVirtualResourceCommand>(bytes);
+        if(!s.resources.RegisterVirtual(c)) {error="Invalid virtual resource registration"; return false;}
+        // sub_82270A08 creates SHADOW_MAP_DIR (depth and texture) at this call site.
+        constexpr uint32_t kSunShadowMapConstructor=0x82270C7C;
+        if(c.constructor_caller==kSunShadowMapConstructor && c.logical_width) s.sun_shadow_map_width=c.logical_width;
         return true;
+      }
       case CommandType::kRegisterReflectionTarget: {
         const auto c=Command<RegisterReflectionTargetCommand>(bytes);
         if(!c.surface || !c.logical_width || !c.logical_height || !c.physical_width || !c.physical_height ||

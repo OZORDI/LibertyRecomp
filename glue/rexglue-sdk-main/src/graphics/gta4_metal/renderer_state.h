@@ -102,6 +102,8 @@ struct Renderer::State {
   bool fusion_cloud_ready = false;
   uint64_t fusion_cloud_serial = 0;
   uint32_t postfx_half_scene_handle = 0;
+  // Width of the title's SHADOW_MAP_DIR; scales the sun-shadow PCF footprint.
+  uint32_t sun_shadow_map_width = 0;
   ui::metal::FrameRing frames;
   ui::metal::FrameRing::Slot* frame=nullptr;
   id<MTLCommandBuffer> commands=nil;

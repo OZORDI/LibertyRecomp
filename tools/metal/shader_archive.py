@@ -37,6 +37,49 @@ FLAG_EARLY_TESTS = 1
 FLAG_LATE_VARIANT = 2
 FLAG_NATIVE_OUTPUT = 4
 FLAG_COVERAGE = 8
+
+# Stock sun-shadow receivers take four rotated PCF taps whose radii are literal
+# shadow-map UV offsets authored for the retail 1280-texel map, so a larger map
+# keeps the same blur. Scale those literal components by
+# SharedConstants::sun_shadow_kernel_scale (byte 0x258, draw_state.h); zero
+# keeps the retail radii. No non-receiver stock shader contains these values.
+SUN_SHADOW_FETCH = "gShadowZSamplerDir_Texture2DDescriptorIndex, gShadowZSamplerDir_SamplerDescriptorIndex"
+SUN_SHADOW_KERNEL_RADII = frozenset({0x3A19999A, 0x3A99999A, 0x3AE66667, 0x3B19999A})
+SUN_SHADOW_KERNEL_OFFSET = 0x258
+_SUN_SHADOW_LITERAL = re.compile(
+    r"^(?P<indent>[ \t]*)float4 (?P<name>c\d+) = (?P<cast>as_type<float4>|asfloat)"
+    r"\(uint4\((?P<a>0x[0-9A-Fa-f]+), (?P<b>0x[0-9A-Fa-f]+), (?P<c>0x[0-9A-Fa-f]+), (?P<d>0x[0-9A-Fa-f]+)\)\);$",
+    re.MULTILINE)
+_SUN_SHADOW_KERNEL_MACROS = f"""#ifndef LibertySunShadowKernelScale
+#ifdef __air__
+#define LibertySunShadowKernelRaw (*(reinterpret_cast<device float*>(g_PushConstants.SharedConstants + {SUN_SHADOW_KERNEL_OFFSET})))
+#else
+#define LibertySunShadowKernelRaw vk::RawBufferLoad<float>(g_PushConstants.SharedConstants + {SUN_SHADOW_KERNEL_OFFSET})
+#endif
+#define LibertySunShadowKernelScale (LibertySunShadowKernelRaw > 0.0f ? LibertySunShadowKernelRaw : 1.0f)
+#endif
+"""
+
+
+def scale_sun_shadow_kernel(source: str) -> tuple[str, int]:
+    """Returns the source and the number of scaled literal components."""
+    if SUN_SHADOW_FETCH not in source:
+        return source, 0
+    scaled = 0
+
+    def replace(match: re.Match[str]) -> str:
+        nonlocal scaled
+        words = [match.group(key) for key in "abcd"]
+        radius = [int(word, 16) in SUN_SHADOW_KERNEL_RADII for word in words]
+        if not any(radius):
+            return match.group(0)
+        scaled += sum(radius)
+        factors = ", ".join("LibertySunShadowKernelScale" if hit else "1.0f" for hit in radius)
+        return (f"{match.group('indent')}float4 {match.group('name')} = {match.group('cast')}"
+                f"(uint4({', '.join(words)})) * float4({factors});")
+
+    result = _SUN_SHADOW_LITERAL.sub(replace, source)
+    return (_SUN_SHADOW_KERNEL_MACROS + result, scaled) if scaled else (source, 0)
 PIXEL = 0
 VERTEX = 1
 SCALAR_CODES = {"float": 0, "int": 1, "uint": 2}
@@ -478,6 +521,7 @@ def build_from_repo(root: Path, output: Path, work: Path, jobs: int = 2,
     header = (root / "glue/rexglue-sdk-main/src/graphics/gta4_native/alpha_to_coverage_util.h").read_text()
     work.mkdir(parents=True, exist_ok=True)
     recovered = []
+    sun_shadow_receivers = 0
     for entry in entries:
         checked_range(entry.air_offset, entry.air_size, len(data), entry.filename)
         if entry.used_texture_mask is None:
@@ -488,6 +532,10 @@ def build_from_repo(root: Path, output: Path, work: Path, jobs: int = 2,
             primary, late, attrs, stage, outputs, flags = prepare_source(original.decode("utf-8"), header)
         except ValueError as error:
             raise ValueError(f"{entry.shader_hash:016X} ({entry.filename}): {error}") from error
+        primary, primary_scaled = scale_sun_shadow_kernel(primary)
+        if late:
+            late, _ = scale_sun_shadow_kernel(late)
+        sun_shadow_receivers += bool(primary_scaled)
         if entry.late_spirv_size and not late:
             if stage != PIXEL or flags & FLAG_EARLY_TESTS:
                 raise ValueError(f"{entry.shader_hash:016X}: inconsistent late-test source")
@@ -507,6 +555,7 @@ def build_from_repo(root: Path, output: Path, work: Path, jobs: int = 2,
     result = {"schema": VERSION, "stock_cache_sha256": cache_fingerprint,
               "coverage_header_sha256": hashlib.sha256(header.encode()).hexdigest(),
               "entries": len(entries), "late_variants": sum(bool(item[2]) for item in recovered),
+              "sun_shadow_kernel_receivers": sun_shadow_receivers,
               "mode": "source-only" if emit_only else "compiled",
               "sources": [{"hash": f"{item[0].shader_hash:016X}", "original_sha256": item[7]} for item in recovered]}
     if not emit_only:

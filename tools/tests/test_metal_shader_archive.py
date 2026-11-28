@@ -275,6 +275,25 @@ class SourceTests(unittest.TestCase):
         for source in ("", "float4 shaderMain(){return 1;}", PIXEL_SOURCE + VERTEX_SOURCE):
             with self.assertRaises(ValueError): a.prepare_source(source, COVERAGE_FIXTURE)
 
+    def test_sun_shadow_kernel_scales_only_radius_components(self):
+        receiver = ("\tfloat4 c251 = as_type<float4>(uint4(0x3A99999A, 0x3AE66667, 0x3F000000, 0x3A19999A));\n"
+                    "\tfloat4 c252 = as_type<float4>(uint4(0x3D93A92A, 0x3E59999A, 0x3F372474, 0x3DCCCCCD));\n"
+                    "\tfloat4 c253 = asfloat(uint4(0x3AE66667, 0x3A99999A, 0x3B19999A, 0x3A19999A));\n"
+                    "\tr0.x = tfetch2D(" + a.SUN_SHADOW_FETCH + ", r8.yx, float2(0, 0), GetTextureLodBias(15)).x;\n")
+        scaled, count = a.scale_sun_shadow_kernel(receiver)
+        self.assertEqual(count, 7)
+        self.assertIn("uint4(0x3A99999A, 0x3AE66667, 0x3F000000, 0x3A19999A)) * float4(LibertySunShadowKernelScale, "
+                      "LibertySunShadowKernelScale, 1.0f, LibertySunShadowKernelScale);", scaled)
+        self.assertIn("c252 = as_type<float4>(uint4(0x3D93A92A, 0x3E59999A, 0x3F372474, 0x3DCCCCCD));", scaled)
+        self.assertIn("SharedConstants + 600", scaled)
+        self.assertTrue(scaled.startswith("#ifndef LibertySunShadowKernelScale"))
+
+    def test_sun_shadow_kernel_leaves_other_shaders_untouched(self):
+        literal = "\tfloat4 c253 = as_type<float4>(uint4(0x3AE66667, 0x3A99999A, 0x3B19999A, 0x3A19999A));\n"
+        self.assertEqual(a.scale_sun_shadow_kernel(literal), (literal, 0))
+        single_tap = "\tfloat4 c255 = as_type<float4>(uint4(0x3F000000, 0x0, 0x0, 0x0));\n\tx = tfetch2D(" + a.SUN_SHADOW_FETCH + ");\n"
+        self.assertEqual(a.scale_sun_shadow_kernel(single_tap), (single_tap, 0))
+
 
 class CppAgreementTests(unittest.TestCase):
     @classmethod
