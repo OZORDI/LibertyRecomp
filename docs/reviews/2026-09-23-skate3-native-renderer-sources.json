@@ -1,0 +1,221 @@
+{
+  "review_date": "2026-09-23",
+  "scope": "Source inspection only; no new build or runtime benchmark.",
+  "repositories": [
+    {
+      "repository": "andrewnakas/skate3-ios-setup",
+      "local_path": "Reference Projects/skate3-ios-setup-fresh",
+      "commit": "1c5addaa39f6622e07958f0434b6662a4905af16",
+      "branch": "master"
+    },
+    {
+      "repository": "andrewnakas/SK8-Engine",
+      "local_path": "Reference Projects/SK8-Engine-ios-fresh",
+      "commit": "780ae8595c44f5a189860a2981c3f9b41b96c35f",
+      "branch": "android"
+    },
+    {
+      "repository": "andrewnakas/rexglue-skate3",
+      "local_path": "Reference Projects/rexglue-skate3-ios-fresh",
+      "commit": "482661620f379015a4b1074c7cd866c4e0beaa8f",
+      "branch": "macos-fast"
+    },
+    {
+      "repository": "LibertyRecomp working tree",
+      "local_path": ".",
+      "base_commit": "55a4dab2c435234ea90c0fb5bd69db9de5e51b91",
+      "note": "Reviewed source includes uncommitted and untracked files; file hashes identify the inspected contents."
+    }
+  ],
+  "files": [
+    {
+      "path": "Reference Projects/SK8-Engine-ios-fresh/.gitmodules",
+      "sha256": "35385fb569a8fcc2829cca7bf54c144e11d88522506b0fe5f7c6548590322968"
+    },
+    {
+      "path": "Reference Projects/SK8-Engine-ios-fresh/src/native/skate3_native_guest_read.h",
+      "sha256": "658e26d1b3679aad10032d81d6d3d71d66ba03392eaf4d61bbeb206ed9052524"
+    },
+    {
+      "path": "Reference Projects/SK8-Engine-ios-fresh/src/skate3_native_render.cpp",
+      "sha256": "fae7bb045a28ddd5e21389469ea5c06d2085035016fbf0420a95408d9cd01dd4"
+    },
+    {
+      "path": "Reference Projects/SK8-Engine-ios-fresh/src/skate3_native_scene.cpp",
+      "sha256": "96e6fc0fa7bec899f52d6c915264afa151d49c8d548c5905051416d7afa7238f"
+    },
+    {
+      "path": "Reference Projects/SK8-Engine-ios-fresh/src/skate3_native_scene.h",
+      "sha256": "1c544cd18b96dff50667d95c27718f260bc38e5bccba448e850ffa1598971614"
+    },
+    {
+      "path": "Reference Projects/SK8-Engine-ios-fresh/src/skate3_native_scene_gpu.cpp",
+      "sha256": "91f42027af2d34142d08d33c7ad145741fdbb26908ec9be39c8bd943de745c6b"
+    },
+    {
+      "path": "Reference Projects/rexglue-skate3-ios-fresh/src/graphics/vulkan/native_rhi_vulkan.cpp",
+      "sha256": "811c0fe9d89b7f6106d5207c9452e0901743331adbd73f6905607e5617e18ee9"
+    },
+    {
+      "path": "Reference Projects/rexglue-skate3-ios-fresh/src/ui/vulkan/vulkan_presenter.cpp",
+      "sha256": "5248c1ee12ca979a118afee49768a1dce2471449a179fcfffef1e1d3fbaca805"
+    },
+    {
+      "path": "Reference Projects/rexglue-skate3-ios-fresh/src/ui/windowed_app_main_sdl.cpp",
+      "sha256": "0eabbd678212316397e9848e5bdf065bf2fe27bae1a12c80889949eaeba24dce"
+    },
+    {
+      "path": "Reference Projects/skate3-ios-setup-fresh/README.md",
+      "sha256": "d83e644e9aed23a888b85ab4c067693625f05c69a8882e14623ea91ea2d9331a"
+    },
+    {
+      "path": "Reference Projects/skate3-ios-setup-fresh/ios_args/README.md",
+      "sha256": "5687d1f4c9dbb77c288ca357e25e99a34ad7dc570b3edcec742854c12b5b51cf"
+    },
+    {
+      "path": "Reference Projects/skate3-ios-setup-fresh/ios_args/cap60_best.txt",
+      "sha256": "d9b3d0312815785542ea7f11ad89f51aed6ab2d9f4e8af8b2e7047b2766521bb"
+    },
+    {
+      "path": "Reference Projects/skate3-ios-setup-fresh/ios_args/cap60_phase12_off.txt",
+      "sha256": "4c336649b387d99b2df7e6b38bec6d3faf8ad224e9c3bb77d6e44494a928a1df"
+    },
+    {
+      "path": "Reference Projects/skate3-ios-setup-fresh/source.json",
+      "sha256": "f5fa998dae64c8632746a92db9f973d9f41969d5be1b1feaef153a3b66ebdf3e"
+    },
+    {
+      "path": "docs/NATIVE_MEMORY_PROFILING.md",
+      "sha256": "643d5b7831029646bb3fa0d3a0407114780b3d1cc4bdf717a904812bfaecb85d"
+    },
+    {
+      "path": "docs/metal-texture-cache-pressure.md",
+      "sha256": "49f101796a2cc730b18d2950277f096f31e5a99908d69ba80fe707a9b9a87357"
+    },
+    {
+      "path": "glue/rexglue-sdk-main/gta4-recomp/src/gta4_native_hooks.cpp",
+      "sha256": "bede0b72ae3bfc46a242a4c0802d135b091529983c427a1b3646002909cddbdd"
+    },
+    {
+      "path": "glue/rexglue-sdk-main/include/rex/graphics/gta4_native/title_commands.h",
+      "sha256": "ebb69045cc3d09ad2374e3ee8174df90345f3fd6e6ddc810f7652baf870bd6c0"
+    },
+    {
+      "path": "glue/rexglue-sdk-main/src/graphics/gta4_metal/attachment_passes.mm",
+      "sha256": "4045f024f1665bcb3b29e8ccafe4220ffc87eeb5a0f520c50a40c85747a456ec"
+    },
+    {
+      "path": "glue/rexglue-sdk-main/src/graphics/gta4_metal/draw.mm",
+      "sha256": "402ca391a7c96aa75054bce45336b7d41fd739a013140582544473b6b8607cdc"
+    },
+    {
+      "path": "glue/rexglue-sdk-main/src/graphics/gta4_metal/encoder_bindings.h",
+      "sha256": "90be112585e1485fcb075a44734fa8a5fc6b30bc6328eb3d05a483d17c902cde"
+    },
+    {
+      "path": "glue/rexglue-sdk-main/src/graphics/gta4_metal/graphics_system.mm",
+      "sha256": "01384bceb865a74591513f3e520bd7e1c86bce3597abf233aae8d1279a1bd35e"
+    },
+    {
+      "path": "glue/rexglue-sdk-main/src/graphics/gta4_metal/pipelines.mm",
+      "sha256": "71a4998cf3fe468d958ec93d9a6fa74743c47f75f8f6c982ea7f1c2c332018c5"
+    },
+    {
+      "path": "glue/rexglue-sdk-main/src/graphics/gta4_metal/present.mm",
+      "sha256": "225eb1ce713eb9d1b6d54a5010a8bc9cb5693984ef84d73d767a3b4e0bba0f06"
+    },
+    {
+      "path": "glue/rexglue-sdk-main/src/graphics/gta4_metal/renderer.mm",
+      "sha256": "f09ba38bdb9e004c2d260c462f2f91f03cab076cd0b7f3a61274624086360fca"
+    },
+    {
+      "path": "glue/rexglue-sdk-main/src/graphics/gta4_metal/renderer_state.h",
+      "sha256": "17e3e34a6e525104cc980c2329e1e5c9c925d1d8547b9915054801f8f778b3e1"
+    },
+    {
+      "path": "glue/rexglue-sdk-main/src/graphics/gta4_metal/resolve.mm",
+      "sha256": "df02c8c5a3e8efcc5ed60b1aa216c2680175b27dca68765ae31fc7777994b899"
+    },
+    {
+      "path": "glue/rexglue-sdk-main/src/graphics/gta4_metal/resource_buffers.mm",
+      "sha256": "0c320769f92e8b73dbf5d648d49a28583fed29c666efa8ec14ee22455c32ea2f"
+    },
+    {
+      "path": "glue/rexglue-sdk-main/src/graphics/gta4_metal/resource_state.h",
+      "sha256": "6f14b814481d68120a3ea3b79945df71f642eaed5dce67bd812a2157d2a5b8ac"
+    },
+    {
+      "path": "glue/rexglue-sdk-main/src/graphics/gta4_metal/resource_textures.mm",
+      "sha256": "32245a122169dcd9ced805c34c3dd020d225101a8a75480100b07e27f4713236"
+    },
+    {
+      "path": "glue/rexglue-sdk-main/src/graphics/gta4_metal/resources.h",
+      "sha256": "55997e9b6d748c85b11725149e946578ac9c639bc74083f743c9f462712487f3"
+    },
+    {
+      "path": "glue/rexglue-sdk-main/src/graphics/gta4_metal/resources.mm",
+      "sha256": "642e31aedd1f0e4ae341a6cc7d3de7dbec816cc118c80ed985ff1e2ba13d75e2"
+    },
+    {
+      "path": "glue/rexglue-sdk-main/src/graphics/gta4_metal/shader_archive.cpp",
+      "sha256": "d44931583698aadc6728b26dbfabe8d63abf7f3f5188f721b99b4ee7ea92348c"
+    },
+    {
+      "path": "glue/rexglue-sdk-main/src/graphics/gta4_metal/shaders.mm",
+      "sha256": "ce5969d2caecf40b945fb851f3970a37686fd6045eb97d488e13aa0b674c6ff4"
+    },
+    {
+      "path": "glue/rexglue-sdk-main/src/graphics/gta4_metal/texture_preparation.h",
+      "sha256": "6e957031941bfff07d3eedb3b589660ee8d30fce438e8e7b50051094da46960f"
+    },
+    {
+      "path": "glue/rexglue-sdk-main/src/graphics/gta4_metal/texture_preparation.mm",
+      "sha256": "ed22d8edffa2c89b84febf88e72cd34fc3d7630717e0619e21a8a9df884d7553"
+    },
+    {
+      "path": "glue/rexglue-sdk-main/src/ui/metal/drawable_request.h",
+      "sha256": "89699d0955445db13e99449922a4a01472909a2a1106eb32aeee27d870842057"
+    },
+    {
+      "path": "glue/rexglue-sdk-main/src/ui/metal/frame_ring.h",
+      "sha256": "27bf60912594733896d7480aef6736a0aa9b9dbe7c9fa570561f809ac757f136"
+    },
+    {
+      "path": "glue/rexglue-sdk-main/src/ui/metal/frame_ring.mm",
+      "sha256": "b040c7d9ac1e84d4e9ffb890bd5eebf81c8b69d2bdac35ff6ec1f731bd017eb8"
+    },
+    {
+      "path": "glue/rexglue-sdk-main/src/ui/metal/presenter.mm",
+      "sha256": "b5c2149688463d1bcfd76a0eac21ebeedc12ed2e15db98d729897b43daf579d6"
+    }
+  ],
+  "calculations": {
+    "method": "Python integer arithmetic",
+    "example_dimensions": [
+      1024,
+      1024
+    ],
+    "base_mip_payloads": {
+      "BC1": {
+        "bytes": 524288,
+        "MiB": 0.5,
+        "ratio_to_BC1": 1.0
+      },
+      "RGB565": {
+        "bytes": 2097152,
+        "MiB": 2.0,
+        "ratio_to_BC1": 4.0
+      },
+      "RGBA8": {
+        "bytes": 4194304,
+        "MiB": 4.0,
+        "ratio_to_BC1": 8.0
+      }
+    },
+    "RGBA8_to_RGB565_payload_ratio": 2.0,
+    "target_60fps_ms": 16.666666666666668,
+    "52_32bit_constants_bytes": 208,
+    "two_title_upload_arena_budget_MiB": 128,
+    "skate_low_water_fraction": 0.875
+  }
+}

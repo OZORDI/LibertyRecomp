@@ -7,6 +7,8 @@
 #include <cstring>
 #include <limits>
 #include <numeric>
+#include <string_view>
+#include <utility>
 #include <rex/input/input.h>
 
 namespace gta4::input {
@@ -25,6 +27,42 @@ constexpr int32_t kActionExtent = 255;
 void SetLabel(ContextTouchControl& control, const char* label) {
   std::strncpy(control.label.data(), label, control.label.size() - 1);
   control.label.back() = '\0';
+}
+
+// Icon ids name files in Resources/touch_icons; an empty id draws the label.
+void SetIcon(ContextTouchControl& control, const char* icon_id) {
+  std::snprintf(control.icon_id.data(), control.icon_id.size(), "%s", icon_id);
+}
+
+// The fixed layout and native help prompts name controls by binding rather
+// than by TouchAction. Map the names that have a matching action icon; the
+// rest (raw pad letters, KICK, BLOCK, PICK UP, ...) keep their text label.
+const char* LabelIconId(std::string_view label) {
+  constexpr std::pair<std::string_view, const char*> icons[] = {
+      {"LOOK", "activity_right_stick"},
+      {"CAMERA", "camera_cycle"}, {"SPRINT", "run_sprint"}, {"RUN", "run_sprint"},
+      {"JUMP", "jump_climb"}, {"ENTER", "context"}, {"EXIT", "context"},
+      {"ATTACK", "melee"}, {"PUNCH", "melee"}, {"FIRE", "fire"}, {"AIM", "aim"},
+      {"FREE AIM", "free_aim"}, {"LOOK BACK", "look_behind"}, {"DUCK", "crouch"},
+      {"CROUCH", "crouch"}, {"PHONE", "phone"}, {"COVER", "cover"}, {"RELOAD", "reload"},
+      {"ZOOM IN", "zoom_in"}, {"ZOOM OUT", "zoom_out"}, {"ACCELERATE", "accelerate"},
+      {"GAS", "accelerate"}, {"BRAKE", "brake"}, {"LIGHTS", "headlights"},
+      {"LIGHT", "headlights"}, {"HANDBRAKE", "handbrake"}, {"HANDBRK", "handbrake"},
+      {"HORN", "horn"}, {"NEXT RADIO", "radio_next"}, {"PREV RADIO", "radio_previous"},
+      {"THROTTLE", "heli_ascend"}, {"THROTTLE UP", "heli_ascend"},
+      {"THROTTLE DOWN", "heli_descend"}, {"DESCEND", "heli_descend"},
+      {"YAW LEFT", "heli_yaw_left"}, {"YAW L", "heli_yaw_left"},
+      {"YAW RIGHT", "heli_yaw_right"}, {"YAW R", "heli_yaw_right"}, {"PAUSE", "pause"},
+      {"ACCEPT", "phone_accept"}, {"SELECT", "phone_accept"}, {"CANCEL", "phone_back"},
+      {"BACK", "phone_back"}, {"UP", "phone_up"}, {"DOWN", "phone_down"},
+      {"LEFT", "phone_left"}, {"RIGHT", "phone_right"}, {"DEPLOY", "deploy"},
+      {"L BRAKE", "parachute_brake_left"}, {"R BRAKE", "parachute_brake_right"},
+      {"DETACH", "detach"}, {"SMOKE", "smoke"},
+  };
+  for (const auto& [name, icon] : icons) {
+    if (name == label) return icon;
+  }
+  return "";
 }
 
 const char* ActionIconId(TouchAction action) {
@@ -123,6 +161,7 @@ void AddCircle(ContextTouchLayout& layout, ContextTouchControlKind kind, rex::ui
       .maximum_y = y + radius,
   };
   SetLabel(control, label);
+  SetIcon(control, LabelIconId(label));
   AddControl(layout, control);
 }
 
@@ -387,8 +426,8 @@ ContextTouchLayout BuildSemanticLayout(ContextTouchMode mode, const ContextTouch
     return layout.controls[layout.control_count - 1];
   };
   const auto primary = [&](A action, const char* label, uint16_t buttons, uint8_t trigger,
-                           size_t slot, V key = V::kNone) {
-    add(action, label, buttons, trigger, right - padding - radius - float(slot % 2) * step,
+                           size_t slot, V key = V::kNone) -> ContextTouchControl& {
+    return add(action, label, buttons, trigger, right - padding - radius - float(slot % 2) * step,
         bottom - padding - radius - float(slot / 2) * step -
             (activity_sticks ? edge * kStickRadiusRatio * 2.0f + gap : 0.0f),
         radius, true,
@@ -415,19 +454,21 @@ ContextTouchLayout BuildSemanticLayout(ContextTouchMode mode, const ContextTouch
     }
     if (mode == ContextTouchMode::kOnFoot || mode == ContextTouchMode::kPhone) {
       if (options.melee) {
-        primary(A::kFire, "PUNCH", X_INPUT_GAMEPAD_B, 0, 0);
-        primary(A::kContext, "ALT", X_INPUT_GAMEPAD_Y, 0, 1);
-        primary(A::kJumpClimb, "KICK", X_INPUT_GAMEPAD_X, 0, 2);
-        primary(A::kRunSprint, "BLOCK", X_INPUT_GAMEPAD_A, 0, 3);
+        // Melee reuses native actions whose regular icons would mislead.
+        SetIcon(primary(A::kFire, "PUNCH", X_INPUT_GAMEPAD_B, 0, 0), "melee");
+        SetIcon(primary(A::kContext, "ALT", X_INPUT_GAMEPAD_Y, 0, 1), "");
+        SetIcon(primary(A::kJumpClimb, "KICK", X_INPUT_GAMEPAD_X, 0, 2), "");
+        SetIcon(primary(A::kRunSprint, "BLOCK", X_INPUT_GAMEPAD_A, 0, 3), "");
       } else if (options.armed || options.aiming || options.in_cover) {
-        primary(A::kFire, options.armed ? "FIRE" : "ATTACK", 0, 2, 0, V::kLButton);
+        auto& fire = primary(A::kFire, options.armed ? "FIRE" : "ATTACK", 0, 2, 0, V::kLButton);
+        if (!options.armed) SetIcon(fire, "melee");
         primary(A::kAim, "AIM", 0, 1, 1, V::kRButton);
         primary(A::kCover, options.in_cover ? "EXIT COVER" : "COVER", X_INPUT_GAMEPAD_RIGHT_SHOULDER, 0, 2, V::kQ);
         primary(A::kReload, "RELOAD", X_INPUT_GAMEPAD_B, 0, 3, V::kR);
       } else {
         // Retail attack remains RT before a melee task is active. The melee
         // task uses B/Y/X/A for punch/alternate/kick/block above.
-        primary(A::kFire, "ATTACK", 0, 2, 0, V::kLButton);
+        SetIcon(primary(A::kFire, "ATTACK", 0, 2, 0, V::kLButton), "melee");
         primary(A::kRunSprint, "RUN", X_INPUT_GAMEPAD_A, 0, 1, V::kShift);
         primary(A::kJumpClimb, "JUMP", X_INPUT_GAMEPAD_X, 0, 2, V::kSpace);
         primary(A::kAim, "AIM", 0, 1, 3, V::kRButton);
@@ -512,6 +553,7 @@ ContextTouchLayout BuildSemanticLayout(ContextTouchMode mode, const ContextTouch
         }
         if (occupied) continue;
         auto& c = add(A::kScript, ScriptLabel(canonical), 0, 0, x, y, script_radius, true, K::kScriptButton);
+        SetIcon(c, LabelIconId(c.label.data()));
         c.script = canonical;
         placed = true;
         ++script_index;
@@ -681,6 +723,10 @@ ContextTouchLayout BuildSemanticLayout(ContextTouchMode mode, const ContextTouch
               mode != ContextTouchMode::kVehiclePassenger && !phone);
       compact(A::kHeadlights, mode == ContextTouchMode::kVehiclePassenger ? "WEAPON" : "WEAPON / LIGHTS",
               X_INPUT_GAMEPAD_X, 0, !phone);
+      if (mode == ContextTouchMode::kVehiclePassenger) {
+        for (size_t i = 0; i < layout.control_count; ++i)
+          if (layout.controls[i].action == A::kHeadlights) SetIcon(layout.controls[i], "weapon_wheel");
+      }
       compact(A::kRadioPrevious, "RADIO -", X_INPUT_GAMEPAD_DPAD_LEFT, 0, !phone);
       compact(A::kRadioNext, "RADIO +", X_INPUT_GAMEPAD_DPAD_RIGHT, 0, !phone);
     }

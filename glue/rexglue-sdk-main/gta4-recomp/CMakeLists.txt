@@ -71,6 +71,13 @@ if(APPLE AND LIBERTY_RECOMP_TARGET_PLATFORM STREQUAL "desktop")
                 "Resources/font_atlases/${LIBERTY_VECTOR_FONT_EPISODE}")
     endforeach()
 
+    # Touch-control icons, one PNG per action icon id. Regenerate them with
+    # tools/prepare_touch_icons.py; the overlay loads Resources/touch_icons.
+    file(GLOB LIBERTY_TOUCH_ICON_RESOURCES CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/res/touch_icons/*.png")
+    set_source_files_properties(${LIBERTY_TOUCH_ICON_RESOURCES} PROPERTIES
+        MACOSX_PACKAGE_LOCATION "Resources/touch_icons")
+
     set(LIBERTY_RPF_AES_KEY_SOURCE
         "${LIBERTY_RECOMP_WORKSPACE_ROOT}/LibertyRecompLib/aes_key.bin")
     set(LIBERTY_RPF_AES_KEY_RESOURCES)
@@ -185,6 +192,7 @@ if(APPLE AND LIBERTY_RECOMP_TARGET_PLATFORM STREQUAL "desktop")
         "${LIBERTY_GC_MACOS_ENTITLEMENTS}"
         ${LIBERTY_BUTTON_PROMPT_RESOURCES}
         ${LIBERTY_VECTOR_FONT_RESOURCES}
+        ${LIBERTY_TOUCH_ICON_RESOURCES}
         ${LIBERTY_RPF_AES_KEY_RESOURCES}
         ${GENERATED_SOURCES}
     )
@@ -339,7 +347,7 @@ if(APPLE AND LIBERTY_RECOMP_TARGET_PLATFORM STREQUAL "desktop")
     # Atlas-only updates also change the bundle seal. Relink so the existing
     # post-build signing step runs after CMake copies the new font resources.
     set_property(TARGET LibertyRecomp APPEND PROPERTY LINK_DEPENDS
-        ${LIBERTY_VECTOR_FONT_RESOURCES})
+        ${LIBERTY_VECTOR_FONT_RESOURCES} ${LIBERTY_TOUCH_ICON_RESOURCES})
 
     set(LIBERTY_MACOS_RUNTIME_BUNDLER
         "${LIBERTY_RECOMP_WORKSPACE_ROOT}/cmake/BundleMacOSRuntime.cmake")

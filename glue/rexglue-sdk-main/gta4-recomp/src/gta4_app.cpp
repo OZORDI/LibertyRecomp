@@ -1102,9 +1102,14 @@ void GTA4App::TitleProfileSyncWorkerMain() {
 
 void GTA4App::OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) {
   gta4::game_center::Initialize();
+  // A touch-icons folder beside the user config overrides bundled icons by id.
+  const auto resources = rex::filesystem::GetExecutableFolder().parent_path() / "Resources";
   context_touch_overlay_ =
       std::make_unique<gta4::input::ContextTouchOverlay>(
-          drawer, immediate_drawer(), native_config_path_.parent_path() / "touch-icons", window());
+          drawer, immediate_drawer(),
+          std::vector<std::filesystem::path>{native_config_path_.parent_path() / "touch-icons",
+                                             resources / "touch_icons"},
+          resources / "font_atlases" / "font1.png", window());
   text_chat_dialog_ = std::make_unique<gta4::input::TextChatDialog>(
       drawer, [this](bool captured) {
         SetTitleInputCaptured(captured);
