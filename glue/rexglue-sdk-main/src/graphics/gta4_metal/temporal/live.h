@@ -48,6 +48,9 @@ class Live {
   // an input to frame generation.
   bool HasSceneOutput() const { return resolved || spatial_fallback; }
   bool TemporalHistoryReset() const { return resolved && resolved_.history_reset; }
+  // Opened from a draw that executed before its frame's BeginScene arrived;
+  // the late BeginScene confirms it instead of restarting the scene.
+  bool provisional = false;
   bool active = false, ui_active = false, resolved = false, depth_captured = false,
        frame_generation = false, ui_exact = true, spatial_fallback = false,
        composite_seen = false;
@@ -72,7 +75,12 @@ class Live {
   uint64_t generated_frames = 0, skipped_generation_frames = 0;
   // Every temporal history reset shows one raw (aliased) frame; count them.
   uint64_t history_resets = 0;
+  // G-buffer writes seen with no open scene / after resolve / inside a scene
+  // (cumulative; diagnostics for scene-boundary ordering).
+  uint64_t orphan_gbuffer_draws = 0, late_gbuffer_draws = 0, scene_gbuffer_draws = 0;
   std::string last_reset_reason;
+  // Who ended the current scene (diagnostics for unresolved scene ends).
+  std::string end_trigger;
   uint64_t composite_shader = 0, filtered_composites = 0;
   uint32_t composite_scene_stage = 0;
   Frame metadata{};

@@ -16,7 +16,7 @@ namespace rex::graphics::gta4_metal {
 template <typename Value> class ConstantUploadCache;
 
 enum class SceneWorkKind { kGeometry, kClear, kResolve, kUpload, kPostProcess, kTemporal, kReadback, kDiagnostic };
-enum class ScenePublicationPoint { kPresent, kReadback, kPressure, kShutdown };
+enum class ScenePublicationPoint { kPresent, kReadback, kPressure, kShutdown, kStream };
 
 // One texture use reported by published work, in encode order. `replaces`
 // means the use discards all prior contents before observing any of them
@@ -38,6 +38,10 @@ struct SceneFrameExecution {
   // of the first work entry passed to the current Encode/EncodeFollowing.
   const FrameLiveness* liveness = nullptr;
   size_t entry = 0;
+  // The title submission this work belongs to. Streamed publications encode
+  // into their own command buffer (`commands`), ordered before it.
+  id<MTLCommandBuffer> submission = nil;
+  id<MTLCommandBuffer> Identity() const { return submission ? submission : commands; }
 };
 
 // A host rendering operation: semantic scene records or a native image pass.
@@ -63,6 +67,12 @@ class SceneFrameWork {
   // means the uses are not described: no texture contents may be discarded
   // across this work.
   virtual bool Accesses(std::vector<FrameTextureAccess>&) const { return false; }
+  // False: the work touches presenter, mailbox or temporal state and must be
+  // encoded on the recording thread into the title submission itself.
+  virtual bool Asynchronous() const { return true; }
+  // True: a following entry may continue this work's render pass, so a
+  // publication is never cut directly after it.
+  virtual bool Continues() const { return false; }
 };
 
 struct SceneFrameReceipt {
@@ -108,7 +118,7 @@ bool RenderFrameScene(const FrameScene&, const SceneFrameExecution&, std::string
 class SceneFrameRecording {
  public:
   struct Statistics {
-    uint64_t publications = 0, pressure_cutoffs = 0, operations = 0;
+    uint64_t publications = 0, pressure_cutoffs = 0, operations = 0, streamed = 0;
     uint64_t prewarm_and_encode_ns = 0;
     size_t peak_owned_bytes = 0;
   };
@@ -118,6 +128,9 @@ class SceneFrameRecording {
   bool Append(std::shared_ptr<const SceneFrameWork>, std::string&);
   std::shared_ptr<const FrameScene> Publish(ScenePublicationPoint, uint64_t title_frame, std::string&);
   bool Consume(ScenePublicationPoint, uint64_t title_frame, std::string&);
+  // Waits for every streamed publication of this recording, then orders the
+  // title submission after them. Required before the submission is committed.
+  bool Synchronize(std::string&);
   bool Matches(id<MTLCommandBuffer> commands) const { return execution_.commands == commands; }
   void SetTiming(std::shared_ptr<SceneGpuTiming> timing) {execution_.timing=std::move(timing);}
   bool consuming() const { return consuming_; }
@@ -133,6 +146,15 @@ class SceneFrameRecording {
   std::shared_ptr<const SceneFrameReceipt> predecessor_;
   bool consuming_ = false, failed_ = false;
   Statistics statistics_;
+  // Streaming: finished prefixes of the frame are encoded by the frame encoder
+  // thread into their own command buffers, each signalling `event_`, while the
+  // recording thread keeps producing. Anything encoded into the title
+  // submission itself ends streaming for this recording (GPU order).
+  bool Stream(std::string&);
+  id<MTLEvent> event_ = nil;
+  uint64_t event_value_ = 0, waited_value_ = 0;
+  size_t synchronous_entries_ = 0;
+  bool main_encoded_ = false;
 };
 
 // A serialized producer call can replace its frame slot at a readback/commit.
@@ -148,6 +170,10 @@ class ScopedSceneFrameRecording {
 };
 
 SceneFrameRecording* CurrentSceneFrameRecording(id<MTLCommandBuffer>) noexcept;
+// Waits until every streamed publication has been encoded and committed.
+bool DrainSceneFrameEncoder(std::string& error);
+// Publications encoded on the frame encoder thread (process total).
+std::atomic<uint64_t>& StreamedScenePublications() noexcept;
 // Standalone utility tests/initialization execute the same owned operation
 // immediately. The title renderer supplies a recording scope on every call.
 bool SubmitSceneFrameWork(id<MTLCommandBuffer>, std::shared_ptr<const SceneFrameWork>, std::string&);

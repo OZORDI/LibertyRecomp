@@ -134,6 +134,8 @@ enum class TextId : uint8_t {
   kAspect32x9,
   kAspect43x18,
   kAspect32x10,
+  kAspect64x27,
+  kAspect12x5,
   kWindowed,
   kFullscreen,
   kOff,
@@ -181,8 +183,6 @@ enum class TextId : uint8_t {
   k4x,
   k8x,
   k16x,
-  k1080p,
-  kFull,
   k30Fps,
   k40Fps,
   k60Fps,
@@ -256,9 +256,11 @@ constexpr std::array kAspectChoices = {
     Choice{"4:3", TextId::kAspect4x3},
     Choice{"5:4", TextId::kAspect5x4},
     Choice{"21:9", TextId::kAspect21x9},
-    Choice{"32:9", TextId::kAspect32x9},
+    Choice{"64:27", TextId::kAspect64x27},
     Choice{"43:18", TextId::kAspect43x18},
+    Choice{"12:5", TextId::kAspect12x5},
     Choice{"32:10", TextId::kAspect32x10},
+    Choice{"32:9", TextId::kAspect32x9},
 };
 constexpr std::array kToggleChoices = {
     Choice{"false", TextId::kOff},
@@ -384,8 +386,9 @@ constexpr std::array kAnisotropicChoices = {
 };
 constexpr std::array kReflectionChoices = {
     Choice{"original", TextId::kOriginal},
-    Choice{"1080p", TextId::k1080p},
-    Choice{"full", TextId::kFull},
+    Choice{"1080p", TextId::kResolution1080p},
+    Choice{"1440p", TextId::kResolution1440p},
+    Choice{"4k", TextId::kResolution4k},
 };
 constexpr std::array kReflectionAaChoices = {
     Choice{"original", TextId::kOriginal},
@@ -520,6 +523,8 @@ constexpr std::array<std::string_view, static_cast<size_t>(TextId::kCount)> kStr
     "32:9",
     "43:18 (3440 x 1440)",
     "32:10",
+    "64:27 (2560 x 1080)",
+    "12:5 (3840 x 1600)",
     "Windowed",
     "Fullscreen",
     "Off",
@@ -567,8 +572,6 @@ constexpr std::array<std::string_view, static_cast<size_t>(TextId::kCount)> kStr
     "4x",
     "8x",
     "16x",
-    "1080p",
-    "Full",
     "30 FPS",
     "40 FPS",
     "60 FPS",
@@ -1139,6 +1142,11 @@ std::string CurrentSettingValue(const Setting& source) {
     value = "vsync";  // Legacy auto/FIFO/mailbox settings all synchronize.
   if (std::string_view(setting.cvar) == "gta4_aspect_ratio" && value == "original")
     value = "16:9";
+  if (std::string_view(setting.cvar) == "gta4_reflection_resolution" && value == "full") {
+    // Legacy preset: show the fixed preset it resolves to.
+    const std::string cap = rex::cvar::GetFlagByName("gta4_reflection_resolution_cap");
+    value = cap == "1080p" ? "1080p" : cap == "display" ? "4k" : "1440p";
+  }
   return value;
 }
 

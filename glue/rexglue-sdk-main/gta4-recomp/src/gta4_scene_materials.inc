@@ -68,18 +68,14 @@ template <bool posed> void EvaluateBody(PPCContext& ctx, uint8_t* base) {
   REX_STORE_U32(kActiveTechnique, 0);
 }
 
-bool Eligible(uint8_t* base, const PPCContext& ctx, uint32_t stack_size) {
-  return rex::graphics::gta4_native::scene::UsesSceneBackend() && ctx.r1.u32 >= stack_size &&
-      scene_host::Readable(base, ctx.r3.u32, 68);
-}
 void Rigid(PPCContext& ctx, uint8_t* base) {
-  if (!Eligible(base, ctx, 160)) {
+  if (!rex::graphics::gta4_native::scene::UsesSceneBackend()) {
     ++counters.fallback_rigid; __imp__sub_828C6620(ctx, base); return;
   }
   EvaluateBody<false>(ctx, base);
 }
 void Posed(PPCContext& ctx, uint8_t* base) {
-  if (!Eligible(base, ctx, 176)) {
+  if (!rex::graphics::gta4_native::scene::UsesSceneBackend()) {
     ++counters.fallback_posed; __imp__sub_828C66E8(ctx, base); return;
   }
   EvaluateBody<true>(ctx, base);

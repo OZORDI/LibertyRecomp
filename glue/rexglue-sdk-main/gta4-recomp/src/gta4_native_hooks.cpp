@@ -2410,9 +2410,14 @@ std::pair<uint32_t, uint32_t> GetReflectionPhysicalExtent(const ReflectionResour
                : std::pair<uint32_t, uint32_t>{1920, 1080};
   }
 
+  // 1440p and 4k are fixed presets; legacy "full" follows the cap setting.
   uint32_t target_height = 1440;
   const std::string_view cap = REXCVAR_GET(gta4_reflection_resolution_cap);
-  if (cap == "1080p") {
+  if (selection == "4k") {
+    target_height = 2160;
+  } else if (selection == "1440p") {
+    target_height = 1440;
+  } else if (cap == "1080p") {
     target_height = 1080;
   } else if (cap == "display") {
     auto* runtime = rex::Runtime::instance();
@@ -4406,6 +4411,29 @@ static const scene::MaterialDispatch* InheritedMaterial(uint8_t* base) {
       LoadU32(base, scene_materials::kActiveTechnique) == applied.technique ? &applied.dispatch : nullptr;
 }
 
+// RAGE effect technique selection (grceffecttech.rs::start_technique).
+// This is a leaf on the host. The retail lighting-mode query for slot 1 is
+// a single table read. The selected technique and cleanup flag remain visible
+// to subsequent material and procedural passes in the title.
+static void SelectSceneTechnique(PPCContext& ctx, uint8_t* base) {
+  if (!scene::UsesSceneBackend()) return __imp__sub_828C6568(ctx, base);
+  const uint32_t effect = ctx.r3.u32;
+  uint32_t mode = LoadU32(base, 0x82B0D1F8);
+  if (mode == UINT32_MAX)
+    mode = LoadU32(base, LoadU32(base, 0x831C2744) ? 0x82B0D1FC : 0x82B0D200);
+  const uint32_t selection = ctx.r6.u32 ? ctx.r6.u32 :
+      LoadU8(base, LoadU32(base, effect + 64) + mode * 3 + ctx.r4.u32);
+  const uint32_t resources = LoadU32(base, effect + 24);
+  if (!selection) {
+    ctx.r3.u64 = 0;
+    return;
+  }
+  REX_STORE_U8(scene_materials::kCleanupEnabled, ctx.r5.u8);
+  const uint32_t technique = LoadU32(base, resources) + (selection - 1) * 16;
+  REX_STORE_U32(scene_materials::kActiveTechnique, technique);
+  ctx.r3.u64 = LoadU16(base, technique + 12);
+}
+
 extern "C" void sub_828C6568(PPCContext& ctx, uint8_t* base) {
   applied_rage_material = {};
   scene_host::Select(ctx.r3.u32, ctx.r4.u32, ctx.r6.u32);
@@ -4421,7 +4449,7 @@ extern "C" void sub_828C6568(PPCContext& ctx, uint8_t* base) {
   const uint32_t explicit_handle = ctx.r6.u32;
   const uint32_t active_before = trace ? LoadU32(base, kActiveDeferredTechniqueGlobal) : 0;
   TraceKnownOffscreenTransformTransition("offscreen-transition-material-list-select", ctx, base,
-                                         __imp__sub_828C6568);
+                                         SelectSceneTechnique);
   if (trace) {
     TraceNativeDeferredSelectorResolution(base, ctx, caller, effect, material_index, explicit_handle,
                                            active_before);
@@ -4454,8 +4482,17 @@ extern "C" void sub_828C64C8(PPCContext& ctx, uint8_t* base) {
                         : 0;
     TraceNativeDeferredSelectorPass(base, uint32_t(ctx.lr));
   }
-  __imp__sub_828C64C8(ctx, base);
-  if (scene::UsesSceneBackend()) {
+  if (!scene::UsesSceneBackend()) return __imp__sub_828C64C8(ctx, base);
+  {
+    const uint32_t resources = LoadU32(base, effect_owner + 24);
+    const uint32_t technique = LoadU32(base, scene_materials::kActiveTechnique);
+    ctx.r3.u64 = LoadU32(base, technique + 8) + selected_pass * 32;
+    REX_STORE_U32(scene_materials::kActivePass, ctx.r3.u32);
+    ctx.r4.u64 = resources + 16;
+    ctx.r5.u64 = resources + 24;
+    ctx.r6.u64 = effect_owner + 20;
+    ctx.r7.u64 = resources + 8;
+    sub_828C8F38(ctx, base);
     auto& applied = applied_rage_material;
     applied.technique = LoadU32(base, scene_materials::kActiveTechnique);
     applied.pass = LoadU32(base, scene_materials::kActivePass);
@@ -4521,10 +4558,24 @@ extern "C" void sub_828D4268(PPCContext& ctx, uint8_t* base) {
                                          scene_models::PosedDrawable);
 }
 
+extern "C" void liberty_scene_set_world(uint8_t* viewport, const uint8_t* matrix);
+extern "C" void liberty_scene_update_matrices(uint8_t* viewport);
+
+static void SetInstanceWorld(PPCContext& ctx, uint8_t* base) {
+  if (!scene::UsesSceneBackend()) return __imp__sub_828BD250(ctx, base);
+  liberty_scene_set_world(GuestPointer(base, ctx.r3.u32 & ~15u), GuestPointer(base, ctx.r4.u32 & ~15u));
+  // Route through the viewport hook so a phone camera still applies its
+  // projection adjustment before the matrix products are published.
+  const auto caller = ctx.lr;
+  ctx.lr = 0x828BD2F8;
+  sub_828BD1D8(ctx, base);
+  ctx.lr = caller;
+}
+
 extern "C" void sub_828BD250(PPCContext& ctx, uint8_t* base) {
   scene_host::World(base, ctx.r4.u32);
   if (!IsNativeMode() || !rex::diagnostics::IsEnabled(rex::diagnostics::Category::kNativeTrace)) {
-    __imp__sub_828BD250(ctx, base);
+    SetInstanceWorld(ctx, base);
     return;
   }
   const uint32_t device = LoadU32(base, kDeferredDeviceGlobal);
@@ -4539,7 +4590,7 @@ extern "C" void sub_828BD250(PPCContext& ctx, uint8_t* base) {
       source_matrix[index] = LoadU32(base, source + index * sizeof(uint32_t));
     }
   }
-  __imp__sub_828BD250(ctx, base);
+  SetInstanceWorld(ctx, base);
   const std::array<uint32_t, 16> after =
       device ? CaptureLiveVertexTransform(base, device) : std::array<uint32_t, 16>{};
   if (!device ||
@@ -4725,6 +4776,30 @@ int32_t TruncateViewportCoordinate(float value) {
 }
 
 }  // namespace
+
+void gta4::scene_producer::UpdateViewportMatrices(PPCContext& ctx, uint8_t* base) {
+  const uint32_t viewport = ctx.r3.u32;
+  liberty_scene_update_matrices(GuestPointer(base, viewport & ~15u));
+  ctx.r3.u64 = viewport + 512u;
+  if (viewport != LoadU32(base, scene_models::kViewState)) return;
+  ctx.r3.u64 = viewport;
+  if (LoadU32(base, 0x831C23D0)) return;
+
+  // Active viewport publishes c0..c15 as four contiguous matrices. A later
+  // material may read either bank before the next world transform is set.
+  const uint32_t device = LoadU32(base, kDeferredDeviceGlobal);
+  const auto publish = [&](bool pixel) {
+    const uint32_t bank = device + (pixel ? 0x1780u : 0x780u);
+    std::memmove(GuestPointer(base, bank & ~15u), GuestPointer(base, viewport + 128), 16 * 16);
+    const uint32_t dirty = device + (pixel ? 8u : 0u);
+    StoreU64(base, dirty, LoadU64(base, dirty) | 0xF000000000000000ull);
+    FloatRegistersChanged(base, device, pixel, 0, 16);
+  };
+  publish(false);
+  if (LoadU8(base, 0x82B09D08)) publish(true);
+  ctx.r3.u64 = device;
+}
+
 
 extern "C" void sub_822CD0E0(PPCContext& ctx, uint8_t* base) {
   static std::atomic<uint32_t> trace_counter{0};
@@ -6807,9 +6882,9 @@ extern "C" void sub_822D1710(PPCContext& ctx, uint8_t* base) {
   ScopedRenderPhaseMarker phase_scope(device, RenderPhase::kCompositePostFx, postfx, caller,
                                      half_scene_texture);
 
-  temporal_host::Event(TemporalEvent::kBeforePostFx);
+  temporal_host::Event(base, device, TemporalEvent::kBeforePostFx);
   __imp__sub_822D1710(ctx, base);
-  temporal_host::Event(TemporalEvent::kAfterPostFx);
+  temporal_host::Event(base, device, TemporalEvent::kAfterPostFx);
 }
 
 extern "C" void sub_821BD0A0(PPCContext& ctx, uint8_t* base) {

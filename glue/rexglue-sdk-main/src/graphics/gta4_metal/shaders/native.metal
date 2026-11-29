@@ -84,6 +84,7 @@ fragment DepthStencilValue liberty_copy_depth_stencil_msaa(float4 position [[pos
 }
 
 #include "postfx_reduce.metal"
+#include "sun_lighting.metal"
 
 // In-pass form of pack_resolve_color's float16 clamp (flag 1): run as a tile
 // dispatch at the end of the pass that produces an MSAA image resolved through

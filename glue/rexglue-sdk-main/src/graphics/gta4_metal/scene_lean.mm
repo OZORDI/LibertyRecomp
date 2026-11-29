@@ -50,8 +50,9 @@ bool LeanBatch::References(id<MTLTexture> image) const noexcept {
 
 bool LeanBatch::Accesses(std::vector<FrameTextureAccess>& out) const {
   for (const auto& draw : draws_) {
-    for (uint32_t i = 0; i < draw.read_count; ++i)
-      if ([draw.reads[i] conformsToProtocol:@protocol(MTLTexture)]) out.push_back({(id<MTLTexture>)draw.reads[i], false});
+    // Liveness keys by object identity; buffers among the reads never match an
+    // attachment and cost nothing to record (no runtime protocol check).
+    for (uint32_t i = 0; i < draw.read_count; ++i) out.push_back({(id<MTLTexture>)draw.reads[i], false});
     for (const auto& auxiliary : draw.auxiliary) if (auxiliary) out.push_back({auxiliary, false});
     for (size_t i = 0; i < draw.colors.size(); ++i)
       if (draw.colors[i]) out.push_back({draw.colors[i], draw.actions.colors[i] == MTLLoadActionClear});
@@ -141,7 +142,7 @@ bool LeanBatch::EncodeGroup(std::span<const LeanBatch* const> group,
   };
   for (size_t batch_index = 0; batch_index < group.size(); ++batch_index) {
     const auto* batch = group[batch_index];
-    if (batch->commands_ != commands) { end(); error = "Lean scene batch belongs to another submission"; return false; }
+    if (batch->commands_ != execution.Identity()) { end(); error = "Lean scene batch belongs to another submission"; return false; }
     // Resolve every program before the first load action of this batch.
     std::array<id<MTLRenderPipelineState>, kMaximumDraws> programs;
     std::array<id<MTLDepthStencilState>, kMaximumDraws> depths;

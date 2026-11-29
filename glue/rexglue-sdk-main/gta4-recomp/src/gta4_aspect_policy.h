@@ -25,12 +25,21 @@ struct Preset {
   std::string_view value, label;
   Ratio ratio;
 };
+// Mobile panels use "auto", which follows the device's drawable exactly.
 inline constexpr std::array kPresets = {
-    Preset{"auto", "Display", {0, 0}},  Preset{"16:9", "Original 16:9", {16, 9}},
-    Preset{"16:10", "16:10", {16, 10}}, Preset{"3:2", "3:2", {3, 2}},
-    Preset{"4:3", "4:3", {4, 3}},       Preset{"5:4", "5:4", {5, 4}},
-    Preset{"21:9", "21:9", {21, 9}},    Preset{"43:18", "43:18 (3440 x 1440)", {43, 18}},
-    Preset{"32:9", "32:9", {32, 9}},    Preset{"32:10", "32:10", {32, 10}},
+    Preset{"auto", "Display", {0, 0}},
+    Preset{"16:9", "Original 16:9", {16, 9}},
+    Preset{"16:10", "16:10", {16, 10}},
+    Preset{"3:2", "3:2", {3, 2}},
+    Preset{"4:3", "4:3", {4, 3}},
+    Preset{"5:4", "5:4", {5, 4}},
+    // Ultrawide monitors.
+    Preset{"21:9", "21:9", {21, 9}},
+    Preset{"64:27", "64:27 (2560 x 1080)", {64, 27}},
+    Preset{"43:18", "43:18 (3440 x 1440)", {43, 18}},
+    Preset{"12:5", "12:5 (3840 x 1600)", {12, 5}},
+    Preset{"32:10", "32:10", {32, 10}},
+    Preset{"32:9", "32:9", {32, 9}},
 };
 constexpr std::string_view CanonicalPreset(std::string_view value) noexcept {
   return value == "original" ? "16:9" : value;

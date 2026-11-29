@@ -100,6 +100,12 @@ struct ResourceStore::State {
     }
   }
   size_t texture_budget = 0;
+  // Render surfaces, resolves and reflections cannot be reloaded. When they
+  // alone fill texture_budget (4K MSAA with a large sun shadow map), admission
+  // may overcommit up to this limit instead of failing the frame. Explicit
+  // test budgets keep it equal to texture_budget.
+  size_t texture_hard_limit = 0;
+  uint64_t texture_overcommits = 0;
   size_t resident_texture_bytes = 0;
   size_t captured_buffer_bytes = 0;
   size_t resident_buffer_bytes = 0;

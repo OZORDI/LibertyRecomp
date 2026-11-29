@@ -8,7 +8,7 @@ add_custom_command(OUTPUT "${METAL_NATIVE_HEADER}"
         --source "${CMAKE_CURRENT_SOURCE_DIR}/shaders/native.metal"
         --output "${METAL_NATIVE_HEADER}" --symbol kMetalNativeLibrary --strict-math
         --sdk macosx --deployment-target "${CMAKE_OSX_DEPLOYMENT_TARGET}"
-    DEPENDS shaders/native.metal shaders/postfx_reduce.metal "${REXGLUE_ROOT}/tools/compile_metal_library.py"
+    DEPENDS shaders/native.metal shaders/postfx_reduce.metal shaders/sun_lighting.metal "${REXGLUE_ROOT}/tools/compile_metal_library.py"
     COMMENT "Compiling Metal attachment-operation shaders" VERBATIM)
 set(METAL_TEMPORAL_HEADER "${METAL_RENDERER_GENERATED}/metal_temporal_library.h")
 add_custom_command(OUTPUT "${METAL_TEMPORAL_HEADER}"
@@ -33,7 +33,7 @@ target_link_libraries(rex-gta4-metal-temporal PUBLIC rex-gta4-metal-scene-frame 
 
 set(METAL_RENDERER_SOURCES renderer.mm scene_input.mm scene_runtime.mm scene_source_memory.mm pipelines.mm scene_pipeline.mm draw.mm scene_capture.mm scene_encoder.mm scene_consumer.mm
     scene_renderer.mm scene_lean.mm scene_retirement.mm scene_texture_versions.mm scene_resource_tracking.mm attachment_passes.mm modern_sky_probe.mm
-    resolve.mm depth_passes.mm readback.mm present.mm post_processing.mm depth_of_field.mm sun_shafts.mm shaders.mm
+    resolve.mm depth_passes.mm readback.mm present.mm post_processing.mm depth_of_field.mm sun_shafts.mm sun_lighting.mm shaders.mm
     resources.mm resource_buffers.mm resource_textures.mm resource_samplers.mm resource_fonts.mm
     texture_preparation.mm temporal/live.mm)
 set_source_files_properties(${METAL_RENDERER_SOURCES} graphics_system.mm

@@ -294,6 +294,7 @@ void TexturePreparation::Decode(Job& job) {
 }
 TexturePreparation::StagingSlice TexturePreparation::Staging(id<MTLDevice> device,id<MTLCommandBuffer> commands,size_t bytes){
   if(!commands||!bytes||bytes>kStagingBudget||commands.status!=MTLCommandBufferStatusNotEnqueued)return {};
+  std::lock_guard staging_lock(staging_mutex_);
   const auto take=[&](Upload& upload)->StagingSlice{
     const size_t offset=(upload.offset+255)&~size_t(255);
     if(offset>upload.capacity||bytes>upload.capacity-offset)return {};

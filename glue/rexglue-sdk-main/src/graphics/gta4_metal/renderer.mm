@@ -1,4 +1,6 @@
 #include "renderer_state.h"
+#include <chrono>
+#include <charconv>
 #include "hot_cvars.h"
 #include "../gta4_native/modern_shader_options.h"
 #include "metal_native_library.h"
@@ -37,6 +39,21 @@ void RefreshHotCvars() {
   // Defined by the title (gta4_app.cpp) with the other shadow settings.
   const double softness = rex::cvar::Query<double>("gta4_shadow_softness");
   g_shadow_softness.store(std::isfinite(softness) && softness > 0.0 ? float(softness) : 1.0f,
+                          std::memory_order_relaxed);
+  const auto finite_or = [](double value, float fallback) {
+    return std::isfinite(value) ? float(value) : fallback;
+  };
+  auto& sun = g_sun_lighting_cvars;
+  const auto anisotropy = rex::cvar::GetFlagByName("gta4_anisotropic_filtering");
+  uint32_t rate = 1;
+  std::from_chars(anisotropy.data(), anisotropy.data() + anisotropy.size(), rate);
+  sun.anisotropy.store(std::clamp(rate, 1u, 16u), std::memory_order_relaxed);
+  sun.enabled.store(rex::cvar::Query<bool>("gta4_modern_sun_shadows"), std::memory_order_relaxed);
+  sun.contact_shadows.store(rex::cvar::Query<bool>("gta4_contact_shadows"), std::memory_order_relaxed);
+  sun.gtao.store(rex::cvar::Query<bool>("gta4_gtao"), std::memory_order_relaxed);
+  sun.ao_radius.store(finite_or(rex::cvar::Query<double>("gta4_gtao_radius"), 1.5f), std::memory_order_relaxed);
+  sun.ao_strength.store(finite_or(rex::cvar::Query<double>("gta4_gtao_strength"), 1.0f), std::memory_order_relaxed);
+  sun.draw_distance.store(finite_or(rex::cvar::Query<double>("gta4_shadow_draw_distance"), 1000.0f),
                           std::memory_order_relaxed);
   auto& h = g_hot_cvars;
   h.prepare_textures.store(rex::cvar::Query<bool>("gta4_metal_prepare_textures"), std::memory_order_relaxed);
@@ -409,6 +426,36 @@ bool Renderer::SubmitImpl(std::span<const std::byte> bytes,std::string& error) {
         if(!s.temporal_enabled)return true;
         const auto c=Command<TemporalCommand>(bytes);auto& t=s.temporal_scene;
         if(c.event==TemporalEvent::kInstance){
+          // The render thread executes frame S's G-buffer before the title's
+          // BeginScene(S) arrives. Open S provisionally from the last real
+          // BeginScene so those draws are classified, jittered and tracked.
+          const auto method=s.anti_aliasing==AntiAliasingMode::kTaa?temporal::Method::kTaa:temporal::Method::kMetalFx;
+          if(!t.active&&s.pending_temporal_begin&&c.epoch==s.pending_temporal_begin->epoch&&
+             c.device==s.pending_temporal_begin->device&&c.sequence==s.pending_temporal_begin->sequence){
+            // This frame's real BeginScene already arrived early; open it now.
+            const auto next=*s.pending_temporal_begin;
+            s.pending_temporal_begin.reset();
+            if(!s.Begin(error))return false;
+            s.EndRender();
+            if(!t.Begin(s.commands,next,method,s.temporal_upscale?next.output_width:next.width,
+                s.temporal_upscale?next.output_height:next.height,s.temporal_generation,error))return false;
+          }else if(!t.active&&s.last_temporal_begin&&c.epoch&&c.epoch==s.last_temporal_begin->epoch&&
+             c.device==s.last_temporal_begin->device&&c.sequence==s.last_temporal_begin->sequence+1){
+            auto next=*s.last_temporal_begin;
+            next.sequence=c.sequence;
+            next.time_ns=uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+            next.flags&=~kTemporalCameraCut;
+            // Same deterministic sequence the title hook uses for Metal TAA.
+            if(next.flags&kTemporalJitterApplied)
+              next.jitter=temporal::Jitter(next.sequence,temporal::JitterPhases(next.width,next.height,
+                  next.output_width,next.output_height));
+            if(!s.Begin(error))return false;
+            s.EndRender();
+            if(!t.Begin(s.commands,next,method,s.temporal_upscale?next.output_width:next.width,
+                s.temporal_upscale?next.output_height:next.height,s.temporal_generation,error))return false;
+            t.provisional=true;
+          }
           const bool current=c.sequence==t.metadata.sequence&&c.epoch==t.metadata.epoch;
           t.main_view=(c.flags&kTemporalMainView)&&current;
           t.execution_scene_geometry=(c.flags&kTemporalSceneGeometry)&&current;
@@ -425,15 +472,53 @@ bool Renderer::SubmitImpl(std::span<const std::byte> bytes,std::string& error) {
         if(!s.Begin(error))return false;
         s.EndRender();
         if(c.event==TemporalEvent::kBeginScene){
+          if(t.active&&t.provisional&&c.sequence==t.metadata.sequence&&c.epoch==t.metadata.epoch&&
+             c.view==t.metadata.view&&c.width==t.config.input_width&&c.height==t.config.input_height){
+            // The late BeginScene confirms the provisional scene. Its draws
+            // already used the provisional jitter; keep it. Camera cuts still
+            // apply (history decisions happen at camera adoption and resolve).
+            t.provisional=false;
+            if(c.flags&kTemporalCameraCut)t.metadata.camera_cut=true;
+            s.last_temporal_begin=c;
+            s.last_temporal_begin->jitter=t.metadata.jitter;
+            s.last_temporal_begin->flags|=t.metadata.jitter_applied?kTemporalJitterApplied:0u;
+            return true;
+          }
+          s.last_temporal_begin=c;
+          if(t.active&&!t.HasSceneOutput()&&c.sequence>t.metadata.sequence&&c.epoch==t.metadata.epoch&&
+             c.view==t.metadata.view&&c.width==t.config.input_width&&c.height==t.config.input_height&&
+             !(c.flags&kTemporalCameraCut)){
+            // Early BeginScene for a later frame: keep drawing the current
+            // scene through its composite; open this one at its first draw.
+            s.pending_temporal_begin=c;
+            return true;
+          }
+          s.pending_temporal_begin.reset();
+          if(t.active)t.end_trigger=fmt::format("begin seq={} epoch={} view={:X} size={}x{} cut={}",
+              c.sequence,c.epoch,c.view,c.width,c.height,bool(c.flags&kTemporalCameraCut));
           if(c.sequence%60==0)REXLOG_INFO("gta4-temporal-begin sequence={} epoch={} view={:X} previous-sequence={} previous-view={:X} previous-world={} phase={}",c.sequence,c.epoch,c.view,t.metadata.sequence,t.metadata.view,t.world_draws,uint32_t(s.Phase()));
           const auto method=s.anti_aliasing==AntiAliasingMode::kTaa?temporal::Method::kTaa:temporal::Method::kMetalFx;
           return t.Begin(s.commands,c,method,s.temporal_upscale?c.output_width:c.width,s.temporal_upscale?c.output_height:c.height,
               s.temporal_generation,error);
         }
-        const bool current=c.sequence==t.metadata.sequence&&c.epoch==t.metadata.epoch&&t.active;
+        // The title stamps postfx with a frame counter that its presenting
+        // thread advances concurrently with the render thread, so a frame's
+        // composite can carry S-1 or S+1 near the boundary. Accept the
+        // adjacent label within the open, unresolved scene; the composite's
+        // unique occurrence id (time_ns) still pairs Before/After and draw.
+        const bool adjacent=c.sequence+1>=t.metadata.sequence&&c.sequence<=t.metadata.sequence+1;
+        const bool current=adjacent&&c.epoch==t.metadata.epoch&&t.active;
         const bool executed=current&&(c.flags&kTemporalCompositeExecution)&&c.time_ns;
         if(c.event==TemporalEvent::kBeforePostFx){
-          if(!executed)return true;
+          // A new composite never opens inside an already-resolved scene.
+          if(!executed||t.HasSceneOutput()){
+            static uint32_t ignored_postfx=0;
+            if(ignored_postfx++<40)
+              REXLOG_INFO("gta4-temporal-postfx-ignored event-seq={} scene-seq={} event-epoch={} scene-epoch={} active={} composite-flag={} occurrence={}",
+                  c.sequence,t.metadata.sequence,c.epoch,t.metadata.epoch,t.active,
+                  bool(c.flags&kTemporalCompositeExecution),c.time_ns);
+            return true;
+          }
           t.active_composite_scope=c.time_ns;t.executed_composite_source.reset();
           return t.CaptureDepth(s.commands,error);
         }
@@ -453,6 +538,7 @@ bool Renderer::SubmitImpl(std::span<const std::byte> bytes,std::string& error) {
         return true;
       }
       case CommandType::kDeviceDestroyed:
+        if(!DrainSceneFrameEncoder(error)) return false;
         s.scene_capture.Clear();
         s.scene_renderer.DeviceLost();
         s.scene_resource_tracking.Clear(); s.scene_auxiliary_versions={};
@@ -460,7 +546,7 @@ bool Renderer::SubmitImpl(std::span<const std::byte> bytes,std::string& error) {
         if(!s.Flush(true,error)) return false;
         s.temporal_scene.Reset();
         s.resources.Clear(); s.shaders.clear(); s.declarations.clear(); s.modern.Reset(); s.phases.Reset();
-        s.postfx_half_scene_handle = 0; s.depth_of_field.ReleaseExtentResources(); s.sun_shafts.ReleaseExtentResources();
+        s.postfx_half_scene_handle = 0; s.depth_of_field.ReleaseExtentResources(); s.sun_shafts.ReleaseExtentResources(); s.sun_lighting.ReleaseExtentResources();
         s.fusion_cloud_mask = nil; s.fusion_cloud_ready = false; return true;
       case CommandType::kRegisterShader: {
         const auto c=Command<RegisterShaderCommand>(bytes);
@@ -549,11 +635,18 @@ bool Renderer::SubmitImpl(std::span<const std::byte> bytes,std::string& error) {
         s.resources.Release(c.resource); s.shaders.erase(c.resource); s.declarations.erase(c.resource); return true;
       }
       case CommandType::kRegisterVirtualResource: {
-        const auto c=Command<RegisterVirtualResourceCommand>(bytes);
+        auto c=Command<RegisterVirtualResourceCommand>(bytes);
+        // Ultra requests a 5120-square sun map. Keep the guest descriptors and
+        // shadow projection in title units; scale the caster and receiver pair
+        // together through the existing physical viewport and resolve paths.
+        if ((c.constructor_caller == kSunShadowMapConstructor ||
+             c.constructor_caller == kSunShadowAliasConstructor) &&
+            c.logical_width == 5120 && c.logical_height == 5120 &&
+            c.physical_width == c.logical_width && c.physical_height == c.logical_height) {
+          c.physical_width = c.physical_height = 10240;
+        }
         if(!s.resources.RegisterVirtual(c)) {error="Invalid virtual resource registration"; return false;}
-        // sub_82270A08 creates SHADOW_MAP_DIR (depth and texture) at this call site.
-        constexpr uint32_t kSunShadowMapConstructor=0x82270C7C;
-        if(c.constructor_caller==kSunShadowMapConstructor && c.logical_width) s.sun_shadow_map_width=c.logical_width;
+        if(c.constructor_caller==kSunShadowMapConstructor) s.sun_shadow_map_width=c.physical_width;
         return true;
       }
       case CommandType::kRegisterReflectionTarget: {

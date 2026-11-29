@@ -23,7 +23,7 @@ REXCVAR_DEFINE_STRING(gta4_texture_filtering, "trilinear", "GTA IV/Graphics/Text
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 REXCVAR_DEFINE_STRING(gta4_anisotropic_filtering, "1x", "GTA IV/Graphics/Texture Filtering",
-                      "Material anisotropic filtering: 1x, 2x, 4x, 8x, or 16x")
+                      "Anisotropic filtering for material textures and modern Metal sun shadows (1x to 16x)")
     .allowed({"1x", "2x", "4x", "8x", "16x"})
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 

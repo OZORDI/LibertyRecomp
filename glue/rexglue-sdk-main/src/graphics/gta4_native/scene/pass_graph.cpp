@@ -141,6 +141,7 @@ Admission PassGraph::Append(Pass pass) noexcept {
       });
     });
     const bool published=std::ranges::any_of(sealed_,[predecessor](const auto& child) {
+      const std::lock_guard busy(child->draining_);
       return child->Contains(predecessor);
     });
     if (!found && !encoded && !published) return reject(Admission::kPredecessor);
@@ -204,6 +205,7 @@ Admission PassGraph::Append(Pass pass) noexcept {
 }
 
 DrainResult PassGraph::Drain(PassEncoder& encoder, Boundary boundary) noexcept {
+  const std::lock_guard draining(draining_);
   DrainResult result;
   if (size_t(boundary) < statistics_.boundaries.size()) ++statistics_.boundaries[size_t(boundary)];
   Collect();
@@ -316,7 +318,10 @@ bool PassGraph::Contains(uint64_t occurrence) const noexcept {
   for (const auto& node:queued_) if (node->pass.occurrence==occurrence) return true;
   for (const auto& batch:in_flight_)
     for (const auto& node:batch->passes_) if (node->pass.occurrence==occurrence) return true;
-  return std::ranges::any_of(sealed_,[occurrence](const auto& child){return child->Contains(occurrence);});
+  return std::ranges::any_of(sealed_,[occurrence](const auto& child){
+    const std::lock_guard busy(child->draining_);
+    return child->Contains(occurrence);
+  });
 }
 void PassGraph::Accumulate(GraphStatistics& destination,const GraphStatistics& source) noexcept {
   destination.encoded+=source.encoded;destination.encode_rejections+=source.encode_rejections;
@@ -358,6 +363,8 @@ void PassGraph::Collect() noexcept {
     return batch->state() != PassRetirement::State::kInFlight;
   });
   std::erase_if(sealed_,[this](const auto& child) {
+    const std::unique_lock busy(child->draining_, std::try_to_lock);
+    if (!busy.owns_lock()) return false;
     child->Collect();
     if (child->device_epoch_==device_epoch_ && child->failed_) failed_=true;
     if (!child->queued_.empty() || !child->in_flight_.empty() || !child->sealed_.empty()) return false;
@@ -381,7 +388,10 @@ void PassGraph::AbandonAfterDeviceLoss() noexcept {
   statistics_.abandoned_on_device_loss += queued_.size();
   ++statistics_.boundaries[size_t(Boundary::kDeviceReset)];
   queued_.clear();
-  for (const auto& child:sealed_) child->AbandonAfterDeviceLoss();
+  for (const auto& child:sealed_) {
+    const std::lock_guard busy(child->draining_);
+    child->AbandonAfterDeviceLoss();
+  }
   failed_ = device_epoch_ == std::numeric_limits<uint64_t>::max();
   if (!failed_) ++device_epoch_;
   ledger_->NotifyProgress();
@@ -391,6 +401,7 @@ GraphStatistics PassGraph::statistics() const noexcept {
   auto result = statistics_;
   result.queued = queued_.size();
   for (const auto& child:sealed_) {
+    const std::lock_guard busy(child->draining_);
     const auto published=child->statistics();
     Accumulate(result,published);result.queued+=published.queued;
   }

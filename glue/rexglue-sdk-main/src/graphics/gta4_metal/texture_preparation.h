@@ -85,6 +85,9 @@ class TexturePreparation {
   void Worker();
   std::unordered_map<uint32_t, std::shared_ptr<Job>> pending_;
   std::mutex mutex_;
+  // Staging is requested by the scene recording thread (direct uploads) and
+  // the frame encoder thread (published TextureUploadWork).
+  std::mutex staging_mutex_;
   std::condition_variable wake_;
   TextureWorkQueue<Job> queue_;
   std::shared_ptr<gta4_native::scene::Budget> preparation_budget_ =

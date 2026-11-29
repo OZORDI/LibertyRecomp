@@ -561,7 +561,10 @@ extern "C" void sub_828BD1D8(PPCContext& ctx, uint8_t* base) {
     for (size_t i = 0; i < matrix.size(); ++i)
       Float(base, viewport + 448 + uint32_t(i) * 4, matrix[i]);
   }
-  __imp__sub_828BD1D8(ctx, base);
+  if (rex::graphics::gta4_native::scene::UsesSceneBackend())
+    gta4::scene_producer::UpdateViewportMatrices(ctx, base);
+  else
+    __imp__sub_828BD1D8(ctx, base);
 }
 void gta4::aspect::TransformScreenVertex(PPCContext& ctx) {
   if (emission.active && !baked_font_depth) {

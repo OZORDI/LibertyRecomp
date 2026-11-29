@@ -11,6 +11,7 @@ namespace rex::graphics::gta4_metal {
 ResourceStore::State::State(std::shared_ptr<ui::metal::MetalContext> c,GuestMemory m)
     : context(std::move(c)),memory(m) {
   texture_budget=std::min<size_t>(2ull*1024ull*1024ull*1024ull,context->device.recommendedMaxWorkingSetSize/2);
+  texture_hard_limit=std::max<size_t>(texture_budget,context->device.recommendedMaxWorkingSetSize/2);
 }
 ResourceStore::ResourceStore(std::shared_ptr<ui::metal::MetalContext> context, GuestMemory memory,
                              size_t buffer_capture_budget, size_t texture_budget,
@@ -18,6 +19,7 @@ ResourceStore::ResourceStore(std::shared_ptr<ui::metal::MetalContext> context, G
     : state_(std::make_unique<State>(std::move(context), memory)) {
   state_->buffer_capture_budget = std::min(buffer_capture_budget, kDefaultBufferCaptureBudget);
   state_->texture_budget = std::min(texture_budget, state_->texture_budget);
+  if (texture_budget != SIZE_MAX) state_->texture_hard_limit = state_->texture_budget;
   state_->vertex_conversion_budget = std::min(vertex_conversion_budget, State::kVertexConversionBudget);
 }
 ResourceStore::~ResourceStore()=default;
@@ -100,23 +102,37 @@ bool ResourceStore::State::AdmitTexture(size_t bytes, uint32_t handle, bool surf
                         reason, bytes, resident_texture_bytes, texture_budget);
     return false;
   };
-  if (bytes > texture_budget) return reject("allocation exceeds budget");
-  const size_t limit = texture_budget - bytes;
-  if (cached <= limit) return true;
+  if (bytes > texture_hard_limit) return reject("allocation exceeds budget");
+  if (cached <= texture_budget && bytes <= texture_budget - cached) return true;
 
   // Preflight before removing anything: a pinned-only failure must preserve all
   // names. Only guest-backed assets (including reproducible font atlases) can be
   // reloaded. Render surfaces, resolves, virtual targets and reflections cannot.
-  std::vector<uint32_t> victims;
+  std::vector<uint32_t> candidates;
+  size_t reloadable = 0;
   for (uint32_t candidate : texture_lru) {
     const auto& texture = textures.at(candidate);
     if ((!surface && candidate == handle) || texture->gpu_produced ||
         virtuals.Find(candidate) || reflections.contains(candidate)) continue;
-    victims.push_back(candidate);
-    cached -= texture->image.allocatedSize;
+    candidates.push_back(candidate);
+    reloadable += texture->image.allocatedSize;
+  }
+  // Reloadable textures keep a texture_budget allowance on top of the pinned
+  // surfaces (4K MSAA targets and a 5120-texel sun map alone approach 2 GiB),
+  // bounded by the hard limit. Explicit test budgets keep the single limit.
+  const size_t pinned = cached - reloadable + (surface ? bytes : 0);
+  const size_t total_limit = std::min(texture_hard_limit,
+      std::max(texture_budget, pinned <= texture_hard_limit - texture_budget ? pinned + texture_budget : texture_hard_limit));
+  if (bytes > total_limit) return reject("insufficient reloadable textures");
+  const size_t limit = total_limit - bytes;
+  std::vector<uint32_t> victims;
+  for (uint32_t candidate : candidates) {
     if (cached <= limit) break;
+    victims.push_back(candidate);
+    cached -= textures.at(candidate)->image.allocatedSize;
   }
   if (cached > limit) return reject("insufficient reloadable textures");
+  if (total_limit > texture_budget) ++texture_overcommits;
   for (uint32_t victim : victims) {
     EraseTexture(victim);
     ++texture_evictions;

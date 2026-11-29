@@ -46,8 +46,8 @@ class GuestFrame {
 void RigidDrawableBody(PPCContext& ctx, uint8_t* base) {
   const uint32_t drawable = ctx.r3.u32, materials = ctx.r4.u32, world = ctx.r5.u32;
   const uint32_t bucket = ctx.r6.u32, lod = ctx.r7.u32, visibility = ctx.r8.u32;
-  const uint32_t list = LoadU32(base, drawable + (lod + 12) * sizeof(uint32_t));
   GuestFrame frame(ctx, base, 160, 0x828D41B0, __savegprlr_24, __restgprlr_24);
+  const uint32_t list = LoadU32(base, drawable + (lod + 12) * sizeof(uint32_t));
   ++counters.drawables;
   ctx.r3.u64 = LoadU32(base, kViewState);
   ctx.r4.u64 = world;
@@ -61,7 +61,7 @@ void RigidDrawableBody(PPCContext& ctx, uint8_t* base) {
     if (!model) continue;
     if (visibility) {
       const uint32_t mask_words = LoadU32(base, visibility);
-      const uint32_t word = LoadU32(base, mask_words + (lod >> 5) * sizeof(uint32_t));
+      const uint32_t word = LoadU32(base, mask_words + uint32_t(int32_t(lod) >> 5) * uint32_t(sizeof(uint32_t)));
       if (!(word & (uint32_t{1} << (lod & 31)))) continue;
     }
     ctx.r4.u64 = materials;
@@ -354,8 +354,8 @@ void FilteredDrawableBody(PPCContext& ctx, uint8_t* base) {
 void PosedDrawableBody(PPCContext& ctx, uint8_t* base) {
   const uint32_t drawable = ctx.r3.u32, materials = ctx.r4.u32, world = ctx.r5.u32;
   const uint32_t pose = ctx.r6.u32, bucket = ctx.r7.u32, lod = ctx.r8.u32, visibility = ctx.r9.u32;
-  const uint32_t list = LoadU32(base, drawable + (lod + 12) * sizeof(uint32_t));
   GuestFrame frame(ctx, base, 352, 0x828D4270, __savegprlr_16, __restgprlr_16);
+  const uint32_t list = LoadU32(base, drawable + (lod + 12) * sizeof(uint32_t));
   ++counters.posed_drawables;
   const uint32_t root_world = ctx.r1.u32 + 80, bone_world = ctx.r1.u32 + 144;
   PrepareRootWorld(ctx, base, root_world, world, pose);
@@ -393,49 +393,26 @@ void PosedDrawableBody(PPCContext& ctx, uint8_t* base) {
   }
 }
 
-// Admission precedes the first title side effect. Once admitted, each loop
-// executes exactly once. There is no fallback after a partially rendered model.
+// The active backend selects the traversal once. The scene path reads each
+// member only on the branch that consumes it, just as the game does.
 void RigidDrawable(PPCContext& ctx, uint8_t* base) {
-  const uint64_t offset = (uint64_t(ctx.r7.u32) + 12) * sizeof(uint32_t);
-  if (!rex::graphics::gta4_native::scene::UsesSceneBackend() || ctx.r1.u32 < 160 || offset > UINT32_MAX ||
-      uint64_t(ctx.r3.u32) + offset > UINT32_MAX ||
-      !scene_host::Readable(base, ctx.r3.u32 + uint32_t(offset), sizeof(uint32_t))) {
-    ++counters.fallback_drawables; __imp__sub_828D41A8(ctx, base); return;
-  }
-  const uint32_t list = LoadU32(base, ctx.r3.u32 + uint32_t(offset));
-  if (!scene_host::Readable(base, list, 6)) {
-    ++counters.fallback_drawables; __imp__sub_828D41A8(ctx, base); return;
-  }
-  RigidDrawableBody(ctx, base);
+  if (rex::graphics::gta4_native::scene::UsesSceneBackend()) return RigidDrawableBody(ctx, base);
+  ++counters.fallback_drawables;
+  __imp__sub_828D41A8(ctx, base);
 }
 void RigidModel(PPCContext& ctx, uint8_t* base) {
-  if (!rex::graphics::gta4_native::scene::UsesSceneBackend() || ctx.r1.u32 < 208 || !scene_host::Readable(base, ctx.r3.u32, 28) ||
-      !scene_host::Readable(base, ctx.r4.u32, 12)) {
-    ++counters.fallback_models; __imp__sub_828C4338(ctx, base); return;
-  }
-  RigidModelBody(ctx, base);
+  if (rex::graphics::gta4_native::scene::UsesSceneBackend()) return RigidModelBody(ctx, base);
+  ++counters.fallback_models;
+  __imp__sub_828C4338(ctx, base);
 }
 void PosedModel(PPCContext& ctx, uint8_t* base) {
-  if (!rex::graphics::gta4_native::scene::UsesSceneBackend() || ctx.r1.u32 < 160 || !scene_host::Readable(base, ctx.r3.u32, 28) ||
-      !scene_host::Readable(base, ctx.r4.u32, 12)) {
-    ++counters.fallback_posed_models; __imp__sub_828C4578(ctx, base); return;
-  }
-  PosedModelBody(ctx, base);
+  if (rex::graphics::gta4_native::scene::UsesSceneBackend()) return PosedModelBody(ctx, base);
+  ++counters.fallback_posed_models;
+  __imp__sub_828C4578(ctx, base);
 }
 void PosedDrawable(PPCContext& ctx, uint8_t* base) {
-  const uint64_t offset = (uint64_t(ctx.r8.u32) + 12) * sizeof(uint32_t);
-  if (!rex::graphics::gta4_native::scene::UsesSceneBackend() || ctx.r1.u32 < 352 || offset > UINT32_MAX ||
-      uint64_t(ctx.r3.u32) + offset > UINT32_MAX ||
-      !scene_host::Readable(base, ctx.r3.u32 + uint32_t(offset), sizeof(uint32_t))) {
-    ++counters.fallback_posed_drawables; __imp__sub_828D4268(ctx, base); return;
-  }
-  const uint32_t list = LoadU32(base, ctx.r3.u32 + uint32_t(offset));
-  if (!scene_host::Readable(base, list, 6) ||
-      (ctx.r5.u32 && !scene_host::Readable(base, ctx.r5.u32, 64)) ||
-      (!ctx.r5.u32 && (uint64_t(ctx.r6.u32) + 16 > UINT32_MAX ||
-                      !scene_host::Readable(base, ctx.r6.u32 + 16, 16)))) {
-    ++counters.fallback_posed_drawables; __imp__sub_828D4268(ctx, base); return;
-  }
-  PosedDrawableBody(ctx, base);
+  if (rex::graphics::gta4_native::scene::UsesSceneBackend()) return PosedDrawableBody(ctx, base);
+  ++counters.fallback_posed_drawables;
+  __imp__sub_828D4268(ctx, base);
 }
 }  // namespace scene_models

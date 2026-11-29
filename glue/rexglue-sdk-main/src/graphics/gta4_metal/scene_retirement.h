@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 namespace rex::graphics::gta4_metal {
@@ -99,5 +100,8 @@ class SceneRetirement final {
   std::array<Slot::Object*, 1024> late_objects_{};
   Statistics statistics_;
   bool admission_open_ = false;
+  // Admission runs on the scene recording thread while published owned batches
+  // of the same submission are prepared on the frame encoder thread.
+  mutable std::mutex mutex_;
 };
 }  // namespace rex::graphics::gta4_metal

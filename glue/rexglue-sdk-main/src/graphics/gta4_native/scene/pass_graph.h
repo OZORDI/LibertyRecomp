@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <vector>
 
@@ -188,6 +189,9 @@ class PassGraph {
   uint64_t collected_progress_ = 0;
   bool failed_ = false;
   GraphStatistics statistics_;
+  // A sealed child drains on the frame encoder thread while its parent
+  // collects on the scene recording thread; a busy child is skipped.
+  mutable std::mutex draining_;
 };
 
 bool Overlaps(const SubresourceRange& a, const SubresourceRange& b) noexcept;

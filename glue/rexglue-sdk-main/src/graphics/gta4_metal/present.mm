@@ -157,12 +157,14 @@ bool Renderer::State::Present(const gta4_native::PresentCommand& present, std::s
   // effects, retirement and CPU acknowledgement still need a finished frame.
   if (commands && !Flush(false,error)) return false;
   if(temporal.active&&(present.submitted_frame<=6||present.submitted_frame%60==0))
-    REXLOG_INFO("gta4-metal-temporal-frame frame={} input={}x{} output={}x{} world={} history={} reactive={} ui={} resolved={} ui-exact={} generated={} geometry-bytes={} jittered={} composite={} composite-shader={:016X} scene-stage={} spatial-fallback={} fallback-reason={} generation-skip={} generated-total={} skipped-total={} base-interval-ms={:.2f} history-resets={} last-reset={}",
+    REXLOG_INFO("gta4-metal-temporal-frame frame={} input={}x{} output={}x{} world={} history={} reactive={} ui={} resolved={} ui-exact={} generated={} geometry-bytes={} jittered={} composite={} composite-shader={:016X} scene-stage={} spatial-fallback={} fallback-reason={} generation-skip={} generated-total={} skipped-total={} base-interval-ms={:.2f} history-resets={} last-reset={} gbuffer(scene/late/orphan)={}/{}/{}",
       present.submitted_frame,temporal.config.input_width,temporal.config.input_height,output_width,output_height,temporal.world_draws,temporal.history_draws,
       temporal.reactive_draws,temporal.ui_draws,temporal.resolved,temporal.ui_exact,generated_pair.generated!=nil,temporal.geometry.owned_bytes(),
       temporal.jittered_draws,temporal.composite_seen,temporal.composite_shader,temporal.composite_scene_stage,temporal.spatial_fallback,temporal.fallback_reason,temporal.generation_skip_reason,
       temporal.generated_frames,temporal.skipped_generation_frames,temporal.presentation_interval_ns*2/1.0e6,
-      temporal.history_resets,temporal.last_reset_reason);
+      temporal.history_resets,temporal.last_reset_reason,temporal.scene_gbuffer_draws,
+      temporal.late_gbuffer_draws,temporal.orphan_gbuffer_draws);
+  if(temporal.active)temporal.end_trigger=fmt::format("present frame={}",present.submitted_frame);
   temporal.End();
   if(present.submitted_frame%300==0){
     const auto material=resources.material_statistics();const auto uploads=resources.preparation_statistics();

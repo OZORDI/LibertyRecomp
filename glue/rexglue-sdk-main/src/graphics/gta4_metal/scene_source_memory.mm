@@ -1,5 +1,7 @@
 #include "scene_source_memory.h"
 #include "resources.h"
+#include "../gta4_native/core/draw_state.h"
+#include "../gta4_native/native_buffer_metadata.h"
 #include <algorithm>
 #include <cstring>
 #include <xxhash.h>
@@ -78,7 +80,7 @@ void SourceMemory::Adopt(uint32_t address,bool physical,SourceBytes bytes) {
   }
   ranges_.insert_or_assign(key,Range{address,physical,std::move(bytes)});
 }
-std::span<const uint8_t> SourceMemory::Read(uint32_t address,size_t length,bool physical) const {
+SourceBytes SourceMemory::Find(uint32_t address,size_t length,bool physical) const {
   if(!length)return {};
   const uint64_t key=Key(address,physical);
   auto next=ranges_.upper_bound(key);
@@ -86,8 +88,45 @@ std::span<const uint8_t> SourceMemory::Read(uint32_t address,size_t length,bool 
     --it;const auto& r=it->second;
     if(r.physical!=physical)break;
     const uint64_t offset=uint64_t(address)-r.address;
-    if(offset<=r.bytes.size() && length<=r.bytes.size()-offset)return {r.bytes.data()+offset,length};
+    if(offset<=r.bytes.size() && length<=r.bytes.size()-offset)return {r.bytes.owner(),r.bytes.offset()+size_t(offset),length};
   }
+  return {};
+}
+size_t SourceMemory::retained_source_bytes() const {
+  size_t total = 0;
+  for (const auto& [key, range] : ranges_)
+    total += range.bytes.owner()->values.capacity();
+  return total;
+}
+bool SourceMemory::SameRanges(const SourceMemory& other) const {
+  return ranges_.size() == other.ranges_.size() &&
+      std::equal(ranges_.begin(), ranges_.end(), other.ranges_.begin(), [](const auto& a, const auto& b) {
+        return a.first == b.first && a.second.bytes.SameStorage(b.second.bytes);
+      });
+}
+bool SourceMemory::DefineBuffer(uint32_t handle) {
+  if (!handle || Buffer(handle)) return true;
+  const auto header = Find(handle, 32, false);
+  if (!header.owner()) return false;
+  using gta4_native::core::LoadGuestWord;
+  const auto flags = LoadGuestWord(header, 0);
+  const auto desc = gta4_native::DecodeNativeBufferMetadata(flags, LoadGuestWord(header, 24), LoadGuestWord(header, 28));
+  if (!desc) return false;
+  auto payload = Find(desc->guest_address, desc->guest_size, false);
+  if (!payload.owner()) return false;
+  buffers_.push_back({handle, flags, desc->guest_address, header, std::move(payload)});
+  return true;
+}
+const SourceMemory::BufferVersion* SourceMemory::Buffer(uint32_t handle) const {
+  if (mesh_) return mesh_->Buffer(handle);
+  for (const auto& buffer : buffers_) if (buffer.handle == handle) return &buffer;
+  return nullptr;
+}
+std::span<const uint8_t> SourceMemory::Read(uint32_t address,size_t length,bool physical) const {
+  if (!length) return {};
+  const auto* owner = physical ? material_ : mesh_;
+  if (auto bytes = (owner ? owner : this)->Find(address, length, physical); bytes.owner())
+    return {bytes.data(), bytes.size()};
   if(!misses_.fetch_add(1,std::memory_order_relaxed)){missing_address_=address;missing_size_=length;missing_physical_=physical;}
   return {};
 }
@@ -96,6 +135,8 @@ std::string SourceMemory::missing_description() const {
 }
 SourceBytes SourceMemory::Share(std::span<const uint8_t> bytes) const {
   for(const auto& blob:blobs_)if(auto found=Subview(blob,bytes);found.owner())return found;
+  if (mesh_) if (auto found = mesh_->Share(bytes); found.owner()) return found;
+  if (material_) if (auto found = material_->Share(bytes); found.owner()) return found;
   for(const auto& [key,range]:ranges_)if(auto found=Subview(range.bytes,bytes);found.owner())return found;
   return {};
 }

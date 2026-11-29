@@ -57,15 +57,42 @@ scene::TextureAllocationStamps TextureStamps(uint32_t handle, const std::array<u
 }  // namespace
 
 // The caller holds the read transaction through synchronous source capture.
-void CaptureInputAllocations(uint8_t* base, scene::Input& input) {
+void CaptureInputAllocations(uint8_t* base, scene::Input& input, const ReadTransaction& transaction) {
   auto& output = input.context.allocations;
   for (size_t i = 0; i < output.vertices.size(); ++i)
     output.vertices[i] = BufferStamps(base, input.geometry.streams[i].handle);
   output.indices = BufferStamps(base, input.geometry.indices);
+  // Texture allocation identity depends only on the published material's
+  // bindings and the allocation registry. Placements sharing that material
+  // resolve its texture footprints once per registry revision.
+  struct Published {
+    std::weak_ptr<const scene::TextureBindings> bindings;
+    uint64_t revision = 0;
+    decltype(scene::BoundAllocations::textures) stamps;
+  };
+  if (!input.material.textures) {
+    output.textures = {};
+    return;
+  }
+  thread_local std::array<Published, 32> cache;
+  const uint64_t revision = transaction.revision();
+  const auto address = reinterpret_cast<uintptr_t>(input.material.textures.get());
+  auto& entry = cache[(address / alignof(scene::TextureBindings)) % cache.size()];
+  const bool cacheable = revision && revision != UINT64_MAX;
+  if (cacheable && entry.revision == revision && entry.bindings.lock() == input.material.textures) {
+    output.textures = entry.stamps;
+    return;
+  }
   for (size_t i = 0; i < output.textures.size(); ++i) {
     const auto& texture = input.material.Bindings()[i];
     output.textures[i] = TextureStamps(texture.handle, texture.fetch);
   }
+  if (cacheable) {
+    entry.bindings = input.material.textures;
+    entry.revision = revision;
+    entry.stamps = output.textures;
+  }
+
 }
 
 void CaptureBoundAllocations(uint8_t* base, std::span<const uint8_t> device_snapshot,

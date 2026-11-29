@@ -191,6 +191,7 @@ class OwnedSceneBatch final : public SceneFrameWork {
     const std::array<const OwnedSceneBatch*,1> group{this};
     return EncodeGroup(group,execution,error);
   }
+  bool Continues() const override { return true; }
   bool Accesses(std::vector<FrameTextureAccess>& out) const override {
     const auto image=[](const scene::Attachment& attachment) -> id<MTLTexture> {
       return attachment.storage ? std::static_pointer_cast<const SceneTexture>(attachment.storage)->image : nil;
@@ -200,8 +201,7 @@ class OwnedSceneBatch final : public SceneFrameWork {
       const auto& actions=record->realization.pass_actions;
       const auto& inputs=record->inputs;
       for (size_t i=0;i<inputs.resource_count && i<inputs.resources.size();++i)
-        if ([inputs.resources[i] conformsToProtocol:@protocol(MTLTexture)])
-          out.push_back({(id<MTLTexture>)inputs.resources[i],false});
+        out.push_back({(id<MTLTexture>)inputs.resources[i],false});
       for (const auto& color:item.auxiliary_colors) if (auto texture=image(color)) out.push_back({texture,false});
       for (size_t i=0;i<item.colors.size();++i)
         if (auto texture=image(item.colors[i])) out.push_back({texture,actions.colors[i]==MTLLoadActionClear});
@@ -255,8 +255,8 @@ class OwnedSceneBatch final : public SceneFrameWork {
     // that a guest phase builder or every task in a game frame has completed.
     combined->evidence.last_occurrence=combined->items.back()->occurrence;
     SceneConsumer consumer(combined,execution.commands,totals->render_passes,error);
-    if (!consumer.Prepare(inputs,*execution.arena,*execution.uploads,totals->uploads,budget)) return false;
     consumer.SetExecution(&execution,execution.entry+group.size()-1);
+    if (!consumer.Prepare(inputs,*execution.arena,*execution.uploads,totals->uploads,budget)) return false;
     if (fold) consumer.FoldResolve(fold);
     bool successful=true;
     for (const auto* part:group) {

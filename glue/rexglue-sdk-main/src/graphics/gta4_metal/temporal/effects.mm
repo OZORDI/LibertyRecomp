@@ -48,6 +48,7 @@ class TemporalScalerWork final : public SceneFrameWork {
     reset=value.reset;
   }
   SceneWorkKind kind() const noexcept override {return SceneWorkKind::kTemporal;}
+  bool Asynchronous() const override {return false;}
   size_t owned_bytes() const noexcept override {return sizeof(*this);}
   bool Encode(const SceneFrameExecution& context,std::string& error) const override {
     if (!effect || !context.commands) {error="Owned MetalFX execution context is absent";return false;}
@@ -114,6 +115,7 @@ class FrameInterpolatorWork final : public SceneFrameWork {
     shouldResetHistory=value.shouldResetHistory;
   }
   SceneWorkKind kind() const noexcept override {return SceneWorkKind::kTemporal;}
+  bool Asynchronous() const override {return false;}
   size_t owned_bytes() const noexcept override {return sizeof(*this);}
   bool Encode(const SceneFrameExecution& context,std::string& error) const override {
     if (!effect || !context.commands) {error="Owned MetalFX execution context is absent";return false;}

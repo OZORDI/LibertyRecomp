@@ -250,9 +250,34 @@ bool Renderer::State::CaptureSceneInput(const scene::Input& input,std::string& e
   const bool final_composite_execution=temporal.execution_composite&&temporal.execution_final_composite&&
       temporal.execution_composite_scope&&temporal.execution_composite_scope==temporal.active_composite_scope;
   const bool composite_draw=temporal_extent&&final_composite_execution&&composite_contract.has_value();
+  if(composite_contract&&temporal.active&&!composite_draw&&!temporal.HasSceneOutput()){
+    static uint32_t rejected_composites=0;
+    if(rejected_composites++<40)
+      REXLOG_INFO("gta4-temporal-composite-rejected scene-seq={} draw-seq={} extent={} target={}x{} input={}x{} "
+          "composite-flag={} final-flag={} scope={} active-scope={} ps={:016X}",
+          temporal.metadata.sequence,temporal.observed_sequence,temporal_extent,targets.width,targets.height,
+          temporal.config.input_width,temporal.config.input_height,temporal.execution_composite,
+          temporal.execution_final_composite,temporal.execution_composite_scope,temporal.active_composite_scope,
+          pixel->second.hash);
+  }
   const bool stock_composite_filter=composite_draw&&composite_contract->filter==temporal::CompositeFilter::kStockF6;
   const auto* primary_depth=targets.depth?resources.Virtual(targets.depth->descriptor.handle):nullptr;
   const auto* primary_color=targets.colors[0]?resources.Virtual(targets.colors[0]->descriptor.handle):nullptr;
+  // Diagnostic: primary G-buffer writes that arrive while no temporal scene is
+  // open, or after it was already resolved, are lost to TAA for their frame.
+  if(targets.samples==1&&(requested_colors&7u)==7u&&fixed.depth_enable&&fixed.depth_write_enable&&
+     primary_depth&&primary_depth->scale_domain==VirtualResourceScaleDomain::kPrimaryScene&&
+     primary_color&&primary_color->scale_domain==VirtualResourceScaleDomain::kPrimaryScene){
+    if(!temporal.active){
+      ++temporal.orphan_gbuffer_draws;
+      if(temporal.orphan_gbuffer_draws<=12||temporal.orphan_gbuffer_draws%5000==0)
+        REXLOG_INFO("gta4-temporal-orphan-gbuffer count={} draw-seq={} draw-view={:X} last-scene-seq={} last-scene-view={:X} renderer-frame={}",
+            temporal.orphan_gbuffer_draws,temporal.observed_sequence,temporal.observed_view,
+            temporal.metadata.sequence,temporal.metadata.view,submitted);
+    }
+    else if(temporal.HasSceneOutput())++temporal.late_gbuffer_draws;
+    else ++temporal.scene_gbuffer_draws;
+  }
   const bool registered_primary=temporal_extent&&primary_depth&&
       primary_depth->scale_domain==VirtualResourceScaleDomain::kPrimaryScene&&
       ((primary_color&&primary_color->scale_domain==VirtualResourceScaleDomain::kPrimaryScene&&(requested_colors&7u)==7u)||
@@ -424,6 +449,12 @@ bool Renderer::State::CaptureSceneInput(const scene::Input& input,std::string& e
   diagnostic_point="draw.textures";
   core::SharedConstants shared{};
   const uint32_t used=pipeline->vertex.used_texture_mask | (pipeline->has_pixel?pipeline->pixel.used_texture_mask:0);
+  // Modern sun shadows sample tree imposter casters bilinearly so their alpha
+  // test cuts smooth, leaf-like outlines instead of 64x64 texel squares.
+  const auto* depth_virtual=targets.depth?resources.Virtual(targets.depth->descriptor.handle):nullptr;
+  const bool smooth_tree_imposter=pipeline->has_pixel && pipeline->pixel.hash==kTreeImposterShadowShader &&
+      depth_virtual && depth_virtual->constructor_caller==kSunShadowMapConstructor &&
+      g_sun_lighting_cvars.enabled.load(std::memory_order_relaxed);
   for(uint32_t stage=0;stage<kTextureStageCount;++stage) {
     shared.texture_2d_indices[stage]=shared.texture_2d_array_indices[stage]=stage;
     shared.texture_3d_indices[stage]=shared.texture_cube_indices[stage]=shared.sampler_indices[stage]=stage;
@@ -434,6 +465,7 @@ bool Renderer::State::CaptureSceneInput(const scene::Input& input,std::string& e
     xenos::xe_gpu_texture_fetch_t fetch{};
     auto* words=reinterpret_cast<uint32_t*>(&fetch);
     for(size_t word=0;word<6;++word) words[word]=input.material.Bindings()[stage].fetch[word];
+    if(smooth_tree_imposter&&stage==0) fetch.min_filter=fetch.mag_filter=xenos::TextureFilter::kLinear;
     scene_textures[stage].fetch = std::bit_cast<std::array<uint32_t,6>>(fetch);
     shared.sampler_lod_bias[stage]=float(fetch.lod_bias)/32.0f;
     if(!handle) {
@@ -635,6 +667,40 @@ bool Renderer::State::CaptureSceneInput(const scene::Input& input,std::string& e
         !modern.settings().enabled ? "modern-shaders-off" :
         !(pipeline->variant & 2u) ? "replacement-not-selected" : "outside-composite-phase");
   }
+  diagnostic_point="draw.sun-lighting";
+  if (pipeline->has_pixel && pipeline->pixel.hash == kDeferredSunLightingShader &&
+      g_sun_lighting_cvars.enabled.load(std::memory_order_relaxed) && sampled_images[4] && sampled_images[15]) {
+    const auto& cvars = g_sun_lighting_cvars;
+    SunLightingSettings settings;
+    settings.anisotropy = cvars.anisotropy.load(std::memory_order_relaxed);
+    settings.contact_shadows = cvars.contact_shadows.load(std::memory_order_relaxed);
+    settings.gtao = cvars.gtao.load(std::memory_order_relaxed);
+    settings.ao_radius = cvars.ao_radius.load(std::memory_order_relaxed);
+    settings.ao_strength = cvars.ao_strength.load(std::memory_order_relaxed);
+    settings.draw_distance = cvars.draw_distance.load(std::memory_order_relaxed);
+    // Split sun draws reuse the mask only while both inputs hold the same
+    // content: any depth or shadow-map write produces a new key.
+    const uint64_t sun_inputs_key = (scene_textures[4].serial * 0x9E3779B97F4A7C15ull) ^
+        (uint64_t(settings.anisotropy) * 0xD6E8FEB86659FD93ull) ^
+        scene_textures[15].serial ^ (uint64_t(scene_textures[4].generation) << 40) ^
+        (uint64_t(scene_textures[15].generation) << 20);
+    if (!sun_lighting.Current(sun_inputs_key, sampled_images[4], sampled_images[15])) EndRender();
+    std::string sun_error;
+    if (auto mask = sun_lighting.Record(context, native_library, commands, sampled_images[4], sampled_images[15],
+            input.material.pixel_constants, input.material.host_constants, settings,
+            sun_inputs_key, sun_error)) {
+      use_produced_image(15, mask);
+      shared.sun_lighting_mask = 1.0f;
+    } else if (!sun_error.empty()) {
+      static std::atomic<uint32_t> reported{0};
+      if (reported.fetch_add(1, std::memory_order_relaxed) < 4)
+        REXLOG_WARN("gta4-metal: modern sun lighting unavailable, using retail shadows: {} "
+            "(depth {}x{} format {} samples {}, shadow {}x{} format {})", sun_error,
+            sampled_images[4].width, sampled_images[4].height, uint32_t(sampled_images[4].pixelFormat),
+            sampled_images[4].sampleCount, sampled_images[15].width, sampled_images[15].height,
+            uint32_t(sampled_images[15].pixelFormat));
+    }
+  }
   for(uint32_t i=0;i<4;++i) shared.color_output[i]=NativeColorOutput(color_bindings[i].address,targets.color_mask&(1u<<i));
   shared.booleans=PackNativeShaderBooleans(input.material.vertex_booleans,input.material.pixel_booleans);
   shared.half_pixel_offset_x=1.0f/float(targets.logical_width);
@@ -828,7 +894,12 @@ bool Renderer::State::CaptureSceneInput(const scene::Input& input,std::string& e
   diagnostic_point="draw.encode";
   const auto cull=DecodeNativeCullRasterState(fixed.cull_mode);
   if(!cull.valid() || !fixed.depth_bias_representable) {error="Unsupported raster or depth bias state"; return false;}
-  const bool depth_clamp=ShouldEnableNativeDepthClampForDraw(fixed.depth_clamp_enable,Phase()==RenderPhase::kLightSetup,
+  // Sun shadow casters are pancaked: geometry nearer the sun than the shadow
+  // camera's near plane (tall buildings when the view frustum is short, e.g.
+  // looking down) is flattened onto it instead of clipped, so the whole
+  // caster still shadows. Fixes shadows that render only partly.
+  const bool sun_shadow_caster=depth_virtual && depth_virtual->constructor_caller==kSunShadowMapConstructor;
+  const bool depth_clamp=sun_shadow_caster || ShouldEnableNativeDepthClampForDraw(fixed.depth_clamp_enable,Phase()==RenderPhase::kLightSetup,
       {fixed.depth_enable,fixed.depth_write_enable,fixed.stencil_enable,fixed.two_sided_stencil,fixed.cull_mode,
        bool(targets.color_mask & requested_colors),fixed.stencil_depth_fail,fixed.stencil_pass,fixed.stencil_write_mask,
        fixed.ccw_stencil_depth_fail,fixed.ccw_stencil_pass,fixed.back_stencil_write_mask});

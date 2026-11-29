@@ -17,7 +17,7 @@ namespace a = gta4::aspect;
 bool Near(double a, double b, double tolerance = 1e-9) { return std::abs(a - b) <= tolerance; }
 void CheckAspectPolicy() {
   ASPECT_REQUIRE(a::CanonicalPreset("original") == "16:9");
-  ASPECT_REQUIRE(a::kPresets.size() == 10);
+  ASPECT_REQUIRE(a::kPresets.size() == 12);
   ASPECT_REQUIRE(!a::ParseRatio("invalid"));
   ASPECT_REQUIRE(a::SelectExtent({2560,1600}, "original", {}) == a::Extent{2560,1440});
   ASPECT_REQUIRE(a::SelectExtent({1920,1080}, "auto", {2560,1600}) == a::Extent{1728,1080});
@@ -26,6 +26,8 @@ void CheckAspectPolicy() {
   ASPECT_REQUIRE(a::SelectExtent({3440,1440}, "auto", {3440,1440}) == a::Extent{3440,1440});
   ASPECT_REQUIRE(a::SelectExtent({3440,1440}, "21:9", {}) == a::Extent{3360,1440});
   ASPECT_REQUIRE(a::SelectExtent({3440,1440}, "43:18", {}) == a::Extent{3440,1440});
+  ASPECT_REQUIRE(a::SelectExtent({2560,1080}, "64:27", {}) == a::Extent{2560,1080});
+  ASPECT_REQUIRE(a::SelectExtent({3840,1600}, "12:5", {}) == a::Extent{3840,1600});
   ASPECT_REQUIRE(a::SelectExtent({1280,720}, "unknown", {}) == a::Extent{1280,720});
   ASPECT_REQUIRE(!a::LimitExtent({},4095).valid());
   ASPECT_REQUIRE(!a::LimitExtent({1920,1080},0).valid());

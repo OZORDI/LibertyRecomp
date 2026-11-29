@@ -87,7 +87,8 @@ GTA4App::~GTA4App() = default;
 
 REXCVAR_DEFINE_STRING(gta4_aspect_ratio, "auto", "GTA IV/Graphics/Display",
                       "Render aspect: auto follows the display; fixed ratios fit without stretching")
-    .allowed({"auto", "original", "16:9", "16:10", "3:2", "4:3", "5:4", "21:9", "43:18", "32:9", "32:10"})
+    .allowed({"auto", "original", "16:9", "16:10", "3:2", "4:3", "5:4", "21:9", "64:27", "43:18",
+              "12:5", "32:10", "32:9"})
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_STRING(gta4_present_mode, "vsync", "GTA IV/Graphics/Display",
                       "Vertical sync: vsync is On; immediate is Off; auto/mailbox are legacy modes")
@@ -133,32 +134,49 @@ REXCVAR_DEFINE_DOUBLE(gta4_shadow_distance_scale, 1.0, "GTA IV/Graphics/Shadows"
 // Read by the Metal renderer, which scales the retail receivers' PCF tap radii
 // (authored for the 1280-texel retail map) by softness * 1280 / map width.
 REXCVAR_DEFINE_DOUBLE(gta4_shadow_softness, 1.0, "GTA IV/Graphics/Shadows",
-                      "Sun-shadow edge softness in shadow-map texels: 1.0 keeps the retail filter "
-                      "width in texels, so larger shadow maps give sharper edges; higher values soften")
+                      "Retail sun-shadow filter width in shadow-map texels (modern sun shadows off): 1.0 keeps "
+                      "the retail width, so larger maps give sharper edges; higher values soften")
     .range(0.25, 8.0);
+REXCVAR_DEFINE_BOOL(gta4_modern_sun_shadows, true, "GTA IV/Graphics/Shadows",
+  "Replace the retail sun-shadow filter with crisp, noise-free shadows (one-texel edges) on the game's shadow map, "
+  "plus contact shadows and GTAO (Metal)");
+REXCVAR_DEFINE_BOOL(gta4_contact_shadows, true, "GTA IV/Graphics/Shadows",
+  "Add screen-space contact shadows for small details the sun shadow map cannot resolve (modern sun shadows)");
+REXCVAR_DEFINE_BOOL(gta4_gtao, true, "GTA IV/Graphics/Shadows",
+  "Ground-truth ambient occlusion on the sun's ambient term, plus micro-shadowing of direct sun "
+  "where occlusion is strong (grounds cars and wall bases; modern sun shadows)");
+REXCVAR_DEFINE_DOUBLE(gta4_gtao_radius, 1.5, "GTA IV/Graphics/Shadows",
+  "Ambient-occlusion world radius in metres").range(0.25, 8.0);
+REXCVAR_DEFINE_DOUBLE(gta4_gtao_strength, 1.0, "GTA IV/Graphics/Shadows",
+  "Ambient-occlusion strength exponent; 0 disables darkening").range(0.0, 4.0);
+REXCVAR_DEFINE_DOUBLE(gta4_shadow_draw_distance, 1000.0, "GTA IV/Graphics/Shadows",
+  "Distance in metres at which modern sun shadows finish fading out").range(50.0, 10000.0);
 REXCVAR_DEFINE_STRING(gta4_reflection_resolution, "1080p", "GTA IV/Graphics/Reflections",
-                      "Reflection resolution preset: original, 1080p, or full")
-    .allowed({"original", "1080p", "full"})
+                      "Reflection resolution: original (the game's 320x180 mirrors and water, "
+                      "256x256 environment map), 1080p, 1440p, or 4k. Legacy \"full\" follows "
+                      "gta4_reflection_resolution_cap")
+    .allowed({"original", "1080p", "1440p", "4k", "full"})
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_STRING(gta4_reflection_resolution_cap, "1440p", "GTA IV/Graphics/Reflections",
-                      "Maximum Full reflection resolution: 1080p, 1440p, or display")
+                      "Resolution used by the legacy \"full\" reflection preset: 1080p, 1440p, "
+                      "or display")
     .allowed({"1080p", "1440p", "display"})
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_STRING(gta4_mirror_reflection_resolution, "inherit",
                       "GTA IV/Graphics/Reflections/Advanced",
-                      "Mirror reflection override: inherit, original, 1080p, or full")
-    .allowed({"inherit", "original", "1080p", "full"})
+                      "Mirror reflection override: inherit, original, 1080p, 1440p, or 4k")
+    .allowed({"inherit", "original", "1080p", "1440p", "4k", "full"})
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_STRING(gta4_water_reflection_resolution, "inherit",
                       "GTA IV/Graphics/Reflections/Advanced",
-                      "Water reflection override: inherit, original, 1080p, or full")
-    .allowed({"inherit", "original", "1080p", "full"})
+                      "Water reflection override: inherit, original, 1080p, 1440p, or 4k")
+    .allowed({"inherit", "original", "1080p", "1440p", "4k", "full"})
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_STRING(gta4_environment_reflection_resolution, "inherit",
                       "GTA IV/Graphics/Reflections/Advanced",
                       "Vehicle/world environment reflection override: inherit, original, 1080p, "
-                      "or full")
-    .allowed({"inherit", "original", "1080p", "full"})
+                      "1440p, or 4k")
+    .allowed({"inherit", "original", "1080p", "1440p", "4k", "full"})
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_STRING(gta4_reflection_aa, "original", "GTA IV/Graphics/Reflections",
                       "Native reflection capture anti-aliasing: original, off, 2x, or 4x")

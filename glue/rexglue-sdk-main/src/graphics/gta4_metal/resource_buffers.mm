@@ -56,20 +56,35 @@ gta4_native::SurfaceDescriptor GuestMemory::Surface(uint32_t handle) const {
 
 ResourceStore::State::Buffer* ResourceStore::State::CaptureBuffer(uint32_t handle, std::string& error) {
   using namespace gta4_native;
-  const auto header = memory.Read(handle,32);
-  if (header.empty()) { error="Unmapped guest buffer header"; return nullptr; }
-  const uint32_t flags=GuestWord(header,0);
-  const auto metadata=DecodeNativeBufferMetadata(flags,GuestWord(header,24),GuestWord(header,28));
-  if (!metadata || !metadata->HasValidPayload(64u*1024u*1024u)) {
-    error="Invalid guest buffer metadata"; return nullptr;
+  const auto* sources = CurrentSourceMemory();
+  const auto* asset = sources ? sources->Buffer(handle) : nullptr;
+  uint32_t flags;
+  NativeBufferMetadata descriptor;
+  if (asset) {
+    flags = asset->flags;
+    descriptor = {asset->address, uint32_t(asset->payload.size()), false};
+  } else {
+    const auto header = memory.Read(handle, 32);
+    if (header.empty()) { error = "Unmapped guest buffer header"; return nullptr; }
+    flags = GuestWord(header, 0);
+    const auto decoded = DecodeNativeBufferMetadata(flags, GuestWord(header, 24), GuestWord(header, 28));
+    if (!decoded || !decoded->HasValidPayload(64u*1024u*1024u)) {
+      error = "Invalid guest buffer metadata"; return nullptr;
+    }
+    descriptor = *decoded;
   }
   auto found=buffers.find(handle);
-  const bool matches=found!=buffers.end() && found->second.address==metadata->guest_address &&
-      found->second.size==metadata->guest_size && (found->second.flags&0x8000000Fu)==(flags&0x8000000Fu);
-  if (matches && !dirty.contains(handle) && !metadata->guest_locked) {
+  const bool matches=found!=buffers.end() && found->second.address==descriptor.guest_address &&
+      found->second.size==descriptor.guest_size && (found->second.flags&0x8000000Fu)==(flags&0x8000000Fu);
+  if (asset && matches && found->second.payload.SameStorage(asset->payload)) {
+    dirty.erase(handle);
+    TouchBuffer(found->second);
+    return &found->second;
+  }
+  if (!asset && matches && !dirty.contains(handle) && !descriptor.guest_locked) {
     auto& cached=found->second;
     const auto range=GetNativeBufferShadowValidationRange(cached.payload.size(),cached.validation_offset);
-    auto slice=memory.Read(metadata->guest_address+uint32_t(range.offset),range.length);
+    auto slice=memory.Read(descriptor.guest_address+uint32_t(range.offset),range.length);
     // A scene snapshot that deduplicated to the cached owner is the same live
     // immutable storage; equal addresses need no byte comparison.
     if (slice.size()==range.length && (slice.data()==cached.payload.data()+range.offset ||
@@ -79,9 +94,10 @@ ResourceStore::State::Buffer* ResourceStore::State::CaptureBuffer(uint32_t handl
       return &cached;
     }
   }
-  const auto bytes=memory.Read(metadata->guest_address,metadata->guest_size);
+  const std::span<const uint8_t> bytes = asset ? std::span<const uint8_t>(asset->payload) :
+      memory.Read(descriptor.guest_address, descriptor.guest_size);
   if (bytes.empty()) { error="Unmapped guest buffer payload"; return nullptr; }
-  if (matches && found->second.payload.size()==bytes.size() &&
+  if (!asset && matches && found->second.payload.size()==bytes.size() &&
       (bytes.data()==found->second.payload.data() ||
        !std::memcmp(bytes.data(),found->second.payload.data(),bytes.size()))) {
     // Equal in full: keep the scene's current owner, so the next capture
@@ -98,8 +114,9 @@ ResourceStore::State::Buffer* ResourceStore::State::CaptureBuffer(uint32_t handl
   }
   Buffer value;
   value.generation=next_generation++;
-  value.flags=flags; value.address=metadata->guest_address; value.size=metadata->guest_size;
-  value.payload.assign(bytes.begin(),bytes.end());
+  value.flags=flags; value.address=descriptor.guest_address; value.size=descriptor.guest_size;
+  if (asset) value.payload = asset->payload;
+  else value.payload.assign(bytes.begin(),bytes.end());
   EraseBuffer(handle);
   constexpr size_t kMaximumBufferEntries = 65536;
   while (captured_buffer_bytes > buffer_capture_budget - bytes.size() ||

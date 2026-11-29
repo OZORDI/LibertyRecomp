@@ -13,6 +13,7 @@ class TitleOutputWork final : public SceneFrameWork {
   id<MTLTexture> source=nil,destination=nil;
   ui::metal::OutputTransferConstants constants{};
   SceneWorkKind kind() const noexcept override {return SceneWorkKind::kPostProcess;}
+  bool Asynchronous() const override {return false;}
   size_t owned_bytes() const noexcept override {return sizeof(*this);}
   bool Encode(const SceneFrameExecution& context,std::string& error) const override {
     auto descriptor=[MTLRenderPassDescriptor renderPassDescriptor];

@@ -16,6 +16,11 @@ bool Align(size_t value, size_t alignment, size_t& result) {
 UploadSlice UploadArena::Allocate(id<MTLDevice> device, size_t size, size_t alignment) {
   size_t padded_size;
   if (!device || !size || !Align(size, alignment, padded_size) || padded_size > budget_) return {};
+  struct Guard {
+    os_unfair_lock* lock;
+    explicit Guard(os_unfair_lock* value) : lock(value) { os_unfair_lock_lock(lock); }
+    ~Guard() { os_unfair_lock_unlock(lock); }
+  } guard(&lock_);
   size_t index = current_slab_;
   for (size_t visited = 0; visited < slabs_.size(); ++visited) {
     auto& slab = slabs_[index];
@@ -51,8 +56,10 @@ UploadSlice UploadArena::Allocate(id<MTLDevice> device, size_t size, size_t alig
 }
 
 void UploadArena::Reset() {
+  os_unfair_lock_lock(&lock_);
   for (auto& slab : slabs_) slab.used = 0;
   current_slab_ = 0;
+  os_unfair_lock_unlock(&lock_);
 }
 
 }  // namespace rex::ui::metal

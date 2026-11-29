@@ -608,8 +608,9 @@ void Live::End() {
                   metadata.sequence, jittered_draws, composite_seen, uncovered_frames_);
   }
   if (active && (!resolved || !composite_ready_))
-    ResetHistory(!resolved ? fmt::format("scene ended unresolved (world={} composite-seen={})",
-                                         world_draws, composite_seen)
+    ResetHistory(!resolved ? fmt::format("scene ended unresolved (world={} composite-seen={} seq={} provisional={} by {})",
+                                         world_draws, composite_seen, metadata.sequence, provisional,
+                                         end_trigger.empty() ? "unknown" : end_trigger)
                            : std::string("scene ended before its composite output"));
   active = ui_active = resolved = depth_captured = adopted_camera = execution_camera_valid = false;
   spatial_fallback = composite_seen = composite_ready_ = false;
@@ -625,6 +626,8 @@ void Live::End() {
   inputs.exposure = nil;
   ui_exact = true;
   main_view = false;
+  provisional = false;
+  end_trigger.clear();
   execution_scene_geometry = execution_screen_space = execution_attributed = false;
   execution_composite = execution_final_composite = false;
   execution_composite_scope = active_composite_scope = 0;

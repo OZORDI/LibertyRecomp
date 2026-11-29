@@ -1,5 +1,6 @@
 #pragma once
 #include "renderer.h"
+#include <optional>
 #include "../gta4_native/scene/input.h"
 #include "scene_capture.h"
 #include "scene_renderer.h"
@@ -13,6 +14,7 @@
 #include "post_processing.h"
 #include "depth_of_field.h"
 #include "sun_shafts.h"
+#include "sun_lighting.h"
 #include "modern_sky_probe.h"
 #include "temporal/live.h"
 #include "frame_work_qos.h"
@@ -93,9 +95,18 @@ struct Renderer::State {
   std::shared_ptr<ScenePipelineMetrics> pipeline_metrics=std::make_shared<ScenePipelineMetrics>();
   temporal::Live temporal_scene;
   bool temporal_enabled=false,temporal_upscale=false,temporal_generation=false;
+  // Last BeginScene the title actually issued; provisional scenes chain only
+  // from a real one, so non-world frames never open scenes indefinitely.
+  std::optional<gta4_native::TemporalCommand> last_temporal_begin;
+  // A BeginScene that arrived while an earlier frame's scene was still being
+  // drawn (the title's main thread runs ahead of its render thread). It opens
+  // when its own frame's first draw arrives, never by cutting off the scene in
+  // progress before that scene's composite.
+  std::optional<gta4_native::TemporalCommand> pending_temporal_begin;
   PostProcessing post_processing;
   DepthOfField depth_of_field;
   SunShafts sun_shafts;
+  SunLighting sun_lighting;
   id<MTLBuffer> fusion_tone_lut = nil;
   id<MTLBuffer> fusion_cloud_mask = nil;
   uint32_t fusion_cloud_width = 0, fusion_cloud_height = 0;

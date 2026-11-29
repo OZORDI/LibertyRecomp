@@ -106,7 +106,10 @@ struct SharedConstants {
   // Multiplies the retail sun-shadow PCF tap radii in stock receivers
   // (tools/metal/shader_archive.py reads byte 0x258). Zero keeps retail radii.
   float sun_shadow_kernel_scale = 0.0f;
-  float motion_blur_padding = 0.0f;
+  // 1 when stage 15 of the deferred sun pass holds the modern sun-lighting
+  // mask (x = sun visibility, y = ambient occlusion) instead of the title's
+  // shadow map (tools/metal/shader_archive.py reads byte 0x25C).
+  float sun_lighting_mask = 0.0f;
   // Fusion-compatible exponential-height fog parameters followed by the
   // camera, projection scale, and guest row-major inverse-view matrix. Shader overrides use
   // the validity mask before consuming any captured guest state.
@@ -140,6 +143,7 @@ static_assert(offsetof(SharedConstants, conditional_survey_index) == 0x248);
 static_assert(offsetof(SharedConstants, conditional_rendering_index) == 0x24C);
 static_assert(offsetof(SharedConstants, motion_blur_time_scale) == 0x250);
 static_assert(offsetof(SharedConstants, sun_shadow_kernel_scale) == 0x258);
+static_assert(offsetof(SharedConstants, sun_lighting_mask) == 0x25C);
 static_assert(offsetof(SharedConstants, fog_parameters) == 0x260);
 static_assert(offsetof(SharedConstants, camera_position) == 0x270);
 static_assert(offsetof(SharedConstants, view_inverse_matrix) == 0x280);

@@ -294,6 +294,31 @@ class SourceTests(unittest.TestCase):
         single_tap = "\tfloat4 c255 = as_type<float4>(uint4(0x3F000000, 0x0, 0x0, 0x0));\n\tx = tfetch2D(" + a.SUN_SHADOW_FETCH + ");\n"
         self.assertEqual(a.scale_sun_shadow_kernel(single_tap), (single_tap, 0))
 
+    SUN_PASS = ("\tr4.x = tfetch2D(\n#ifdef __air__\n\t\tg_Texture2DDescriptorHeap,\n\t\tg_SamplerDescriptorHeap,\n#endif\n"
+                "\t\tGBufferTextureSampler3_Texture2DDescriptorIndex, GBufferTextureSampler3_SamplerDescriptorIndex, "
+                "r0.xy, float2(0, 0), GetTextureLodBias(4)).x;\n"
+                "\tr1.x = (float)((xenosMul((float)(r4.w), (float)(r1.x)) + r0.z));\n"
+                "\tif (p0)\n\t{\n\t\tr1.yzw = (float3)((xenosMul((float3)(r1.yyy), (float3)(gLightAmbient1.zyx)) + gLightAmbient0.zyx));\n\t}\n"
+                "\tif (!p0)\n\t{\n\t\tr1.yzw = (float3)((xenosMul((float3)(r0.zzz), (float3)(gLightAmbient1.zyx)) + gLightAmbient0.zyx));\n\t}\n")
+
+    def test_sun_lighting_routes_visibility_and_ambient_through_mask(self):
+        patched, applied = a.apply_modern_sun_lighting(self.SUN_PASS, a.SUN_LIGHTING_SHADER)
+        self.assertTrue(applied)
+        self.assertIn("SharedConstants + 604", patched)
+        fetch = patched.index("libertySunMask = tfetch2D(")
+        self.assertLess(fetch, patched.index("GBufferTextureSampler3_Texture2DDescriptorIndex"))
+        self.assertIn(a.SUN_SHADOW_FETCH + ", r0.xy,", patched)
+        blend = patched.index("r1.x = (float)((xenosMul((float)(r4.w)")
+        self.assertLess(blend, patched.index("if (libertySunMaskActive) r1.x = libertySunMask.x;"))
+        self.assertEqual(patched.count("if (libertySunMaskActive) r1.yzw *= libertySunMask.y;"), 2)
+
+    def test_sun_lighting_only_patches_the_deferred_sun_pass(self):
+        self.assertEqual(a.apply_modern_sun_lighting(self.SUN_PASS, 0x1234), (self.SUN_PASS, False))
+        with self.assertRaises(ValueError):
+            a.apply_modern_sun_lighting(self.SUN_PASS.replace("r4.w", "r4.z"), a.SUN_LIGHTING_SHADER)
+        with self.assertRaises(ValueError):
+            a.apply_modern_sun_lighting(self.SUN_PASS.replace("gLightAmbient1", "gLightAmbientX"), a.SUN_LIGHTING_SHADER)
+
 
 class CppAgreementTests(unittest.TestCase):
     @classmethod

@@ -10,11 +10,6 @@ struct BindingCounters {
 };
 BindingCounters binding_counters;
 
-bool BindingEligible(uint8_t* base, const PPCContext& ctx, size_t header_size) {
-  return rex::graphics::gta4_native::scene::UsesSceneBackend() && ctx.r1.u32 >= 144 &&
-      scene_host::Readable(base, ctx.r3.u32, header_size);
-}
-
 void ApplyPassBody(PPCContext& ctx, uint8_t* base) {
   const uint64_t pass = ctx.r3.u64, vertex_table = ctx.r4.u64, pixel_table = ctx.r5.u64;
   const uint64_t values = ctx.r6.u64, definitions = ctx.r7.u64;
@@ -109,7 +104,7 @@ template <bool pixel> void BindStageBody(PPCContext& ctx, uint8_t* base) {
 }
 
 void ApplyPass(PPCContext& ctx, uint8_t* base) {
-  if (!BindingEligible(base, ctx, 32)) {
+  if (!rex::graphics::gta4_native::scene::UsesSceneBackend()) {
     binding_counters.fallback.fetch_add(1, std::memory_order_relaxed);
     __imp__sub_828C8F38(ctx, base); return;
   }
@@ -123,14 +118,14 @@ void ApplyPass(PPCContext& ctx, uint8_t* base) {
         binding_counters.parameters.load(std::memory_order_relaxed));
 }
 void BindVertex(PPCContext& ctx, uint8_t* base) {
-  if (!BindingEligible(base, ctx, 12)) {
+  if (!rex::graphics::gta4_native::scene::UsesSceneBackend()) {
     binding_counters.fallback.fetch_add(1, std::memory_order_relaxed);
     __imp__sub_828C8DB0(ctx, base); return;
   }
   BindStageBody<false>(ctx, base);
 }
 void BindPixel(PPCContext& ctx, uint8_t* base) {
-  if (!BindingEligible(base, ctx, 12)) {
+  if (!rex::graphics::gta4_native::scene::UsesSceneBackend()) {
     binding_counters.fallback.fetch_add(1, std::memory_order_relaxed);
     __imp__sub_828C8E80(ctx, base); return;
   }

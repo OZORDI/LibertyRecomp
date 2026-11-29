@@ -19,7 +19,10 @@ struct LayoutInput {
   uint32_t handle = 0, count = 0, maximum_stream = 0;
   std::array<VertexElement, kMaximumVertexElementCount> elements{};
 };
-struct StreamInput { uint32_t handle = 0, offset = 0, stride = 0; };
+struct StreamInput {
+  uint32_t handle = 0, offset = 0, stride = 0;
+  bool operator==(const StreamInput&) const = default;
+};
 struct TextureInput {
   uint32_t handle = 0, font_id = 0;
   std::array<uint32_t,6> fetch{};
@@ -38,6 +41,7 @@ struct GeometryInput {
   std::shared_ptr<const LayoutInput> layout;
   std::array<StreamInput,kVertexStreamCount> streams{};
   uint32_t indices = 0;
+  bool operator==(const GeometryInput&) const = default;
 };
 struct MaterialInput {
   uint32_t vertex_program = 0, pixel_program = 0;

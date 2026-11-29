@@ -10,12 +10,15 @@ using Catch::Approx;
 
 TEST_CASE("Aspect presets accept legacy configuration and fit independently of resolution", "[gta4-aspect]") {
   REQUIRE(a::CanonicalPreset("original") == "16:9");
-  REQUIRE(a::kPresets.size() == 10);
+  REQUIRE(a::kPresets.size() == 12);
   REQUIRE_FALSE(a::ParseRatio("bogus"));
   REQUIRE(a::SelectExtent({2560,1600}, "original", {}) == a::Extent{2560,1440});
   REQUIRE(a::SelectExtent({1920,1080}, "auto", {2560,1600}) == a::Extent{1728,1080});
   REQUIRE(a::SelectExtent({3440,1440}, "43:18", {}) == a::Extent{3440,1440});
   REQUIRE(a::SelectExtent({3440,1440}, "21:9", {}) == a::Extent{3360,1440});
+  REQUIRE(a::SelectExtent({2560,1080}, "64:27", {}) == a::Extent{2560,1080});
+  REQUIRE(a::SelectExtent({3840,1600}, "12:5", {}) == a::Extent{3840,1600});
+  REQUIRE(a::SelectExtent({3840,2160}, "12:5", {}) == a::Extent{3840,1600});
   REQUIRE(a::SelectExtent({2560,1600}, "16:10", {}) == a::Extent{2560,1600});
   REQUIRE(a::SelectExtent({1920,1080}, "auto", {}) == a::Extent{1920,1080});
   REQUIRE(a::SelectExtent({1920,1080}, "bogus", {}) == a::Extent{1920,1080});

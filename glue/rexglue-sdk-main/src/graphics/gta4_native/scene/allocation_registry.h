@@ -60,6 +60,9 @@ class AllocationRegistry {
   explicit AllocationRegistry(size_t maximum_records = 32768)
       : accounting_(std::make_shared<Accounting>(maximum_records)) {}
   Guard Acquire() const { return Guard(mutex_); }
+  uint64_t Revision(const Guard& guard) const {
+    return guard.owns_lock() && guard.mutex() == &mutex_ ? event_ : 0;
+  }
 
   // Always establishes a new allocation lifetime, including same-address and
   // same-size reuse. Overlaps are retired conservatively before publication.

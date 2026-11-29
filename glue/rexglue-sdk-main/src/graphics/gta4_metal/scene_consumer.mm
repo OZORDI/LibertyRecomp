@@ -30,7 +30,7 @@ bool SceneConsumer::Prepare(std::span<const std::shared_ptr<const SceneDrawRecor
         error_="Execution records do not match the sealed publication"; return false;
       }
       if (records[i]->retirement != retirement ||
-          (retirement && (!retirement->Matches(commands_,budget) || !retirement->CanPrepare(*records[i])))) {
+          (retirement && (!retirement->Matches(execution_ ? execution_->Identity() : commands_,budget) || !retirement->CanPrepare(*records[i])))) {
         error_="Prepaid scene resources belong to a different submission or were already prepared"; return false;
       }
     }

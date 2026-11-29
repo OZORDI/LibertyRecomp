@@ -97,6 +97,7 @@ class LeanBatch final : public SceneFrameWork {
               const std::shared_ptr<SceneDepthState>& depth);
   bool References(id<MTLTexture> image) const noexcept;
   bool Accesses(std::vector<FrameTextureAccess>&) const override;
+  bool Continues() const override { return true; }
 
  private:
   // `fold`/`folded`: NativeMsaaResolve hook (scene_native_pass.h), same contract as the owned path.

@@ -7,6 +7,7 @@ struct PPCContext;
 namespace rex::system { class IGraphicsSystem; }
 namespace gta4::scene_resources { struct Palette; }
 namespace gta4::scene_producer {
+void UpdateViewportMatrices(PPCContext& ctx, uint8_t* base);
 // Translates explicit diagnostic/legacy capture calls at their synchronous
 // source boundary. No title draw/state packet crosses the native scene ABI.
 std::optional<bool> Submit(rex::system::IGraphicsSystem*,uint32_t abi,const void*,size_t);

@@ -1,4 +1,5 @@
 #pragma once
+#include <os/lock.h>
 
 #import <Metal/Metal.h>
 
@@ -35,6 +36,9 @@ class UploadArena {
     std::byte* data = nullptr;
     uint64_t gpu_address = 0;
   };
+  // The scene recording thread and the frame encoder thread both allocate from
+  // the active slot (lean records vs. owned preparation).
+  os_unfair_lock lock_ = OS_UNFAIR_LOCK_INIT;
   std::vector<Slab> slabs_;
   // Keep the current slab hot; wrap only when it cannot satisfy the request.
   // Earlier slabs can still contain useful space for smaller allocations.

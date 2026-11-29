@@ -80,6 +80,53 @@ def scale_sun_shadow_kernel(source: str) -> tuple[str, int]:
 
     result = _SUN_SHADOW_LITERAL.sub(replace, source)
     return (_SUN_SHADOW_KERNEL_MACROS + result, scaled) if scaled else (source, 0)
+
+
+# Modern sun lighting (glue/rexglue-sdk-main/src/graphics/gta4_metal/sun_lighting.mm)
+# writes an RG16F mask (x = sun visibility including the distance fade, y =
+# ambient occlusion) and rebinds it to stage 15 of the deferred sun pass,
+# deferred_lighting_ps0. The renderer sets SharedConstants::sun_lighting_mask
+# (byte 0x25C) to 1 only for draws whose stage 15 holds that mask; otherwise
+# the retail shadow lookup runs unchanged.
+SUN_LIGHTING_SHADER = 0x7B14CAC2A31D4199
+SUN_LIGHTING_MASK_OFFSET = 0x25C
+_SUN_LIGHTING_MACROS = f"""#ifdef __air__
+#define LibertySunLightingMaskRaw (*(reinterpret_cast<device float*>(g_PushConstants.SharedConstants + {SUN_LIGHTING_MASK_OFFSET})))
+#else
+#define LibertySunLightingMaskRaw vk::RawBufferLoad<float>(g_PushConstants.SharedConstants + {SUN_LIGHTING_MASK_OFFSET})
+#endif
+"""
+_SUN_LIGHTING_DEPTH_FETCH = (
+    "\tr4.x = tfetch2D(\n#ifdef __air__\n\t\tg_Texture2DDescriptorHeap,\n\t\tg_SamplerDescriptorHeap,\n#endif\n"
+    "\t\tGBufferTextureSampler3_Texture2DDescriptorIndex, GBufferTextureSampler3_SamplerDescriptorIndex, "
+    "r0.xy, float2(0, 0), GetTextureLodBias(4)).x;\n")
+_SUN_LIGHTING_MASK_FETCH = (
+    "\tconst bool libertySunMaskActive = LibertySunLightingMaskRaw > 0.5f;\n"
+    "\tfloat2 libertySunMask = float2(1.0f, 1.0f);\n"
+    "\tif (libertySunMaskActive)\n"
+    "\t\tlibertySunMask = tfetch2D(\n#ifdef __air__\n\t\t\tg_Texture2DDescriptorHeap,\n\t\t\tg_SamplerDescriptorHeap,\n#endif\n"
+    f"\t\t\t{SUN_SHADOW_FETCH}, r0.xy, float2(0, 0), GetTextureLodBias(15)).xy;\n")
+_SUN_LIGHTING_SHADOW_BLEND = "\tr1.x = (float)((xenosMul((float)(r4.w), (float)(r1.x)) + r0.z));\n"
+_SUN_LIGHTING_AMBIENT = re.compile(
+    r"^(?P<indent>[ \t]*)r1\.yzw = \(float3\)\(\(xenosMul\(\(float3\)\(r[01]\.(?:yyy|zzz)\), "
+    r"\(float3\)\(gLightAmbient1\.zyx\)\) \+ gLightAmbient0\.zyx\)\);\n", re.MULTILINE)
+
+
+def apply_modern_sun_lighting(source: str, shader_hash: int) -> tuple[str, bool]:
+    """Routes deferred_lighting_ps0's sun visibility and ambient through the mask."""
+    if shader_hash != SUN_LIGHTING_SHADER:
+        return source, False
+    if source.count(_SUN_LIGHTING_DEPTH_FETCH) != 1 or source.count(_SUN_LIGHTING_SHADOW_BLEND) != 1:
+        raise ValueError("deferred sun pass no longer matches the sun-lighting transform")
+    if len(_SUN_LIGHTING_AMBIENT.findall(source)) != 2:
+        raise ValueError("deferred sun pass ambient terms no longer match the sun-lighting transform")
+    result = source.replace(_SUN_LIGHTING_DEPTH_FETCH, _SUN_LIGHTING_MASK_FETCH + _SUN_LIGHTING_DEPTH_FETCH)
+    result = result.replace(_SUN_LIGHTING_SHADOW_BLEND, _SUN_LIGHTING_SHADOW_BLEND +
+                            "\tif (libertySunMaskActive) r1.x = libertySunMask.x;\n")
+    result = _SUN_LIGHTING_AMBIENT.sub(
+        lambda match: match.group(0) + f"{match.group('indent')}if (libertySunMaskActive) r1.yzw *= libertySunMask.y;\n",
+        result)
+    return _SUN_LIGHTING_MACROS + result, True
 PIXEL = 0
 VERTEX = 1
 SCALAR_CODES = {"float": 0, "int": 1, "uint": 2}
@@ -522,6 +569,7 @@ def build_from_repo(root: Path, output: Path, work: Path, jobs: int = 2,
     work.mkdir(parents=True, exist_ok=True)
     recovered = []
     sun_shadow_receivers = 0
+    sun_lighting_passes = 0
     for entry in entries:
         checked_range(entry.air_offset, entry.air_size, len(data), entry.filename)
         if entry.used_texture_mask is None:
@@ -533,9 +581,12 @@ def build_from_repo(root: Path, output: Path, work: Path, jobs: int = 2,
         except ValueError as error:
             raise ValueError(f"{entry.shader_hash:016X} ({entry.filename}): {error}") from error
         primary, primary_scaled = scale_sun_shadow_kernel(primary)
+        primary, primary_sun_lighting = apply_modern_sun_lighting(primary, entry.shader_hash)
         if late:
             late, _ = scale_sun_shadow_kernel(late)
+            late, _ = apply_modern_sun_lighting(late, entry.shader_hash)
         sun_shadow_receivers += bool(primary_scaled)
+        sun_lighting_passes += primary_sun_lighting
         if entry.late_spirv_size and not late:
             if stage != PIXEL or flags & FLAG_EARLY_TESTS:
                 raise ValueError(f"{entry.shader_hash:016X}: inconsistent late-test source")
@@ -556,6 +607,7 @@ def build_from_repo(root: Path, output: Path, work: Path, jobs: int = 2,
               "coverage_header_sha256": hashlib.sha256(header.encode()).hexdigest(),
               "entries": len(entries), "late_variants": sum(bool(item[2]) for item in recovered),
               "sun_shadow_kernel_receivers": sun_shadow_receivers,
+              "sun_lighting_passes": sun_lighting_passes,
               "mode": "source-only" if emit_only else "compiled",
               "sources": [{"hash": f"{item[0].shader_hash:016X}", "original_sha256": item[7]} for item in recovered]}
     if not emit_only:

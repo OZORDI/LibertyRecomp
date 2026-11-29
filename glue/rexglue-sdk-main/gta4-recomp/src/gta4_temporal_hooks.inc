@@ -106,7 +106,7 @@ void Begin(uint8_t* base, uint32_t device, uint32_t viewport) {
         next.sequence,next.view,bool(boundary),boundary.composite_phase,boundary.reason);
   SubmitNativeCommand(next);
 }
-void Event(TemporalEvent event) {
+void Event(uint8_t* base, uint32_t device, TemporalEvent event) {
   if (!enabled.load(std::memory_order_acquire))
     return;
   TemporalCommand command;
@@ -115,6 +115,14 @@ void Event(TemporalEvent event) {
     command = scene;
   }
   command.event = event;
+  // Postfx executes on the render thread with that frame's draws, which may
+  // trail the main thread's BeginScene for the next frame. Label it exactly
+  // like those draws (submitted-frame counter), or the renderer would see the
+  // composite of frame S stamped S+1 and never resolve S.
+  if (base && device && command.device == device) {
+    const uint64_t label = uint64_t(LoadU32(base, device + kSubmittedFrameOffset)) + 1;
+    if (label == command.sequence || label + 1 == command.sequence) command.sequence = label;
+  }
   const auto lighting=GetNativeLightingContext();
   thread_local std::vector<TemporalCommand> postfx_scopes;
   const auto composite_flags=TemporalCompositeExecutionFlags(lighting,false);
@@ -151,7 +159,13 @@ void Draw(uint8_t* base, uint32_t device, std::span<const uint8_t> replay_vertex
       std::lock_guard lock(scene_mutex);
       primary = scene;
     }
-    if (c.sequence == primary.sequence && c.device == primary.device) {
+    // The render thread executes a frame's draw lists (G-buffer included)
+    // before the main thread's G-buffer phase issues that frame's BeginScene.
+    // Draws one frame ahead of the hook's scene therefore keep its epoch and
+    // report their camera, so the renderer can open that scene provisionally.
+    const bool anticipated = c.device == primary.device && primary.sequence &&
+                             c.sequence == primary.sequence + 1;
+    if ((c.sequence == primary.sequence || anticipated) && c.device == primary.device) {
       c.epoch = primary.epoch;
       std::array<float, 16> projection{}, inverse{};
       if (c.view && LoadFiniteGuestFloats(base, c.view + kViewportProjectionOffset, projection) &&
@@ -165,7 +179,9 @@ void Draw(uint8_t* base, uint32_t device, std::span<const uint8_t> replay_vertex
         // Retail queues copies of grcViewport. Their addresses identify command
         // storage, not different cameras. Compare the unchanged camera fields;
         // model-world/WVP regions deliberately do not participate.
-        classified_main =
+        // An anticipated draw's camera belongs to a frame the hook has not
+        // begun; it cannot be matched against the previous frame's camera.
+        classified_main = !anticipated &&
             equal(projection, primary.projection) && equal(inverse, primary.view_inverse);
         classified_projection = projection;
         classified_inverse = inverse;

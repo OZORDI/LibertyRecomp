@@ -14,6 +14,7 @@ SceneRetirement::SceneRetirement(std::shared_ptr<const RetirementBudget::Lease> 
     id<MTLCommandBuffer> commands) : charge_(std::move(charge)), commands_(commands),
       slot_bytes_(std::make_shared<std::atomic<size_t>>(0)) {}
 SceneRetirement::Statistics SceneRetirement::statistics() const noexcept {
+  std::lock_guard lock(mutex_);
   auto result = statistics_;
   result.metadata_bytes = charge_->bytes + table_.capacity * sizeof(Pin) + slot_bytes_->load();
   return result;
@@ -89,6 +90,8 @@ template<class T> bool SceneRetirement::Admission::AddOwner(
   pins_.push_back({value.get(),kind,value,nil});++count_;return true;
 }
 bool SceneRetirement::Admission::Prepare(const SceneDrawRecord& record) {
+  std::unique_lock<std::mutex> lock;
+  if (owner_) lock = std::unique_lock(owner_->mutex_);
   if (!owner_ || prepared_ || exclusive_ || owner_->admission_open_ || record.retirement ||
       !record.item || !record.item->geometry || !record.item->material || !record.item->view ||
       record.inputs.resource_count > record.inputs.resources.size()) return false;
@@ -158,6 +161,7 @@ bool SceneRetirement::Admission::Prepare(const SceneDrawRecord& record) {
 }
 void SceneRetirement::Admission::Commit(SceneDrawRecord& record) noexcept {
   assert(prepared_ && exclusive_ && target_ == &record && !record.retirement);
+  std::lock_guard lock(owner_->mutex_);
   if (replacement_.capacity) std::swap(owner_->table_, replacement_);
   for (size_t i = 0; i < count_; ++i) Insert(owner_->table_, std::move(pins_[i]));
   owner_->statistics_.unique_owners += count_;
@@ -176,6 +180,7 @@ bool SceneRetirement::CanPrepare(const SceneDrawRecord& record) const noexcept {
 }
 bool SceneRetirement::StorePrepared(const SceneDrawRecord& record,
     const PreparedSceneDraw& draw) noexcept {
+  std::lock_guard lock(mutex_);
   if (!CanPrepare(record) || !draw.program || !draw.depth_state ||
       draw.inputs.get() != &record.inputs || draw.resource_count > draw.resources.size()) return false;
   // PreparedSceneDraw owns these values through this call. Probe borrowed

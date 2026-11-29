@@ -39,6 +39,10 @@ class SourceBytes {
 class SourceMemoryCache;
 class SourceMemory {
  public:
+  struct BufferVersion {
+    uint32_t handle, flags, address;
+    SourceBytes header, payload;
+  };
   struct Range {uint32_t address=0;bool physical=false;SourceBytes bytes;};
   // captured, when supplied, receives the owned bytes covering the request.
   bool Capture(GuestMemory,SourceMemoryCache&,uint32_t address,size_t length,bool physical,std::string&,
@@ -48,13 +52,28 @@ class SourceMemory {
   void Adopt(uint32_t address,bool physical,SourceBytes bytes);
   // The enclosing frame record owns these immutable banks through execution.
   void BindBlobs(std::span<const SourceBytes> blobs) { blobs_ = blobs; }
+  // Compose the immutable assets with the transient banks for one execution.
+  void BindAssets(const SourceMemory& mesh, const SourceMemory& material) {
+    mesh_ = &mesh;
+    material_ = &material;
+  }
+  bool SameRanges(const SourceMemory&) const;
+  void TakeRanges(SourceMemory& scratch) { ranges_.swap(scratch.ranges_); }
+  void ClearRanges() { ranges_.clear(); }
+  bool DefineBuffer(uint32_t handle);
+  const BufferVersion* Buffer(uint32_t handle) const;
   std::span<const uint8_t> Read(uint32_t address,size_t length,bool physical) const;
   SourceBytes Share(std::span<const uint8_t>) const;
   uint64_t misses() const {return misses_.load(std::memory_order_relaxed);}
   std::string missing_description() const;
-  size_t metadata_bytes()const{return sizeof(*this)+ranges_.size()*sizeof(Range);}
+  size_t retained_source_bytes() const;
+  size_t metadata_bytes()const{return sizeof(*this)+ranges_.size()*sizeof(Range)+buffers_.capacity()*sizeof(BufferVersion);}
  private:
+  SourceBytes Find(uint32_t address, size_t length, bool physical) const;
   std::map<uint64_t,Range> ranges_;
+  std::vector<BufferVersion> buffers_;
+  const SourceMemory* mesh_ = nullptr;
+  const SourceMemory* material_ = nullptr;
   std::span<const SourceBytes> blobs_;
   mutable std::atomic<uint64_t> misses_{0};
   mutable uint32_t missing_address_=0;

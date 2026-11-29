@@ -38,7 +38,7 @@ class DeferredCommandScope {
 enum class GeometryKind : uint32_t { kUnknown, kRigid, kPosed };
 // Addresses below are diagnostic provenance, never dereferenced by a packet
 // consumer and never used as persistent instance/allocation/history identities.
-struct Context {
+struct InstanceContext {
   uint64_t instance_occurrence = 0, submitted_sequence = 0;
   // owner_identity identifies one observed CEntity lifetime, not a whole mesh
   // occurrence or an automatically valid temporal-history key. A fragment,
@@ -60,6 +60,9 @@ struct Context {
   uint32_t world_valid = 0, camera_valid = 0, cached_replay = 0;
   uint32_t command_list = 0, replay_ordinal = 0;
   std::array<float, 16> world{}, projection{}, inverse_view{};
+  bool operator==(const InstanceContext&) const = default;
+};
+struct Context : InstanceContext {
   BoundAllocations allocations{};
   bool operator==(const Context&) const = default;
 };

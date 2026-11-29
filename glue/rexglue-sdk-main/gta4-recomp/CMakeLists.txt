@@ -236,6 +236,38 @@ if(APPLE AND LIBERTY_RECOMP_TARGET_PLATFORM STREQUAL "desktop")
         GTA4_RPF_AES_KEY_SOURCE="${LIBERTY_RPF_AES_KEY_SOURCE}"
     )
 
+    # Compile just the upstream viewport code used by the scene renderer.
+    # A native object avoids pulling the viewer, Bevy or a Rust runtime into the app.
+    find_program(scene_rustc rustc REQUIRED)
+    set(scene_rust_src "${CMAKE_CURRENT_SOURCE_DIR}/src/gta4_scene_view.rs")
+    set(scene_upstream "${LIBERTY_RECOMP_WORKSPACE_ROOT}/third_party/large-steal-car-4")
+    set(scene_archs "${CMAKE_OSX_ARCHITECTURES}")
+    if(NOT scene_archs)
+        set(scene_archs "${CMAKE_SYSTEM_PROCESSOR}")
+    endif()
+    set(scene_objects)
+    foreach(arch IN LISTS scene_archs)
+        string(REPLACE "arm64" "aarch64" rust_arch "${arch}")
+        set(obj "${CMAKE_CURRENT_BINARY_DIR}/scene_view_${arch}.o")
+        add_custom_command(OUTPUT "${obj}"
+            COMMAND "${CMAKE_COMMAND}" -E env "MACOSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}"
+                "${scene_rustc}" --edition=2024 --crate-type=lib --emit=obj -C opt-level=3 -C panic=abort
+                --target "${rust_arch}-apple-darwin" "${scene_rust_src}" -o "${obj}"
+            DEPENDS "${scene_rust_src}" "${scene_upstream}/viewports.rs" "${scene_upstream}/grcviewport.rs"
+            VERBATIM)
+        list(APPEND scene_objects "${obj}")
+    endforeach()
+    list(LENGTH scene_objects scene_arch_count)
+    if(scene_arch_count GREATER 1)
+        set(scene_obj "${CMAKE_CURRENT_BINARY_DIR}/scene_view.o")
+        add_custom_command(OUTPUT "${scene_obj}" COMMAND lipo -create ${scene_objects} -output "${scene_obj}"
+            DEPENDS ${scene_objects} VERBATIM)
+    else()
+        set(scene_obj ${scene_objects})
+    endif()
+    set_source_files_properties("${scene_obj}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
+    target_sources(LibertyRecomp PRIVATE "${scene_obj}")
+
     target_link_libraries(LibertyRecomp PRIVATE
         rex::runtime
         xxHash::xxhash

@@ -521,7 +521,7 @@ bool CaptureAndSubmit(rex::system::IGraphicsSystem* graphics,uint8_t* base,uint3
     if (!compiled && !parameter_scratch) parameter_scratch = FreezeParameters(input.material);
     CheckPublishedPass(base, input, source, compiled ? ReplayBindings(device) : nullptr);
   }
-  if (!replay_context) gta4::scene_resources::CaptureInputAllocations(base, input);
+  if (!replay_context) gta4::scene_resources::CaptureInputAllocations(base, input, transaction);
   if(instance.owner==graphics){input.temporal_instance=instance.command;input.has_temporal_instance=true;}
   if(fire)input.diagnostic_device=guest;
   if (!graphics->SubmitTitleScene(kTitleId, input)) return reject("Metal capture");

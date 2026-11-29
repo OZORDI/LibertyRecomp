@@ -28,8 +28,7 @@ bool NativePassInputs::Validate(id<MTLDevice> device,std::string& error) const {
 }
 void NativePassInputs::Reads(std::vector<FrameTextureAccess>& out) const {
   for (const auto& t:textures) if (t.value) out.push_back({t.value,false});
-  for (const auto& r:resources)
-    if ([r.value conformsToProtocol:@protocol(MTLTexture)]) out.push_back({(id<MTLTexture>)r.value,false});
+  for (const auto& r:resources) out.push_back({(id<MTLTexture>)r.value,false});
 }
 namespace {
 void BindRender(id<MTLRenderCommandEncoder> encoder,const NativePassInputs& input,bool vertex) {

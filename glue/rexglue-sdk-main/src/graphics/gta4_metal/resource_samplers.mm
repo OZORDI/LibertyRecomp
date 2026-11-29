@@ -56,7 +56,14 @@ id<MTLSamplerState> ResourceStore::Sampler(const xenos::xe_gpu_texture_fetch_t& 
         state.mip_filter!=xenos::TextureFilter::kBaseMap;
     const auto filtered=gta4_native::ApplyMaterialTextureFiltering({state.min_filter,state.mag_filter,state.mip_filter},state_->filtering,material);
     state.min_filter=filtered.min_filter; state.mag_filter=filtered.mag_filter; state.mip_filter=filtered.mip_filter;
-    state=gta4_native::ApplyMaterialAnisotropicFiltering(state,state_->anisotropy,material);
+    // Title-bound single-level textures (mip range 0..0; about a third of street
+    // materials) still benefit from anisotropic sampling at grazing angles. Only
+    // admit those the title already samples linearly, so deliberately
+    // point-sampled lookups keep their exact taps.
+    const bool single_level_linear=texture && !texture->gpu_produced && !texture->font_replacement &&
+        texture->image.mipmapLevelCount==1 && state.min_filter==xenos::TextureFilter::kLinear &&
+        state.mag_filter==xenos::TextureFilter::kLinear;
+    state=gta4_native::ApplyMaterialAnisotropicFiltering(state,state_->anisotropy,material||single_level_linear);
     if (texture && texture->font_replacement) {
       state.min_filter = state.mag_filter = state.mip_filter = xenos::TextureFilter::kLinear;
       state.aniso_filter = xenos::AnisoFilter::kDisabled;

@@ -31,6 +31,7 @@ class ReadTransaction {
  public:
   explicit ReadTransaction(bool enabled = scene::UsesSceneBackend())
       : guard_(enabled ? Allocations().Acquire() : scene::AllocationRegistry::Guard{}) {}
+  uint64_t revision() const { return Allocations().Revision(guard_); }
  private:
   scene::AllocationRegistry::Guard guard_;
 };
