@@ -210,9 +210,14 @@ if(GTA4_RECOMP_DESKTOP_APP)
             ${LIBERTY_RPF_AES_KEY_RESOURCES}
         )
     else()
-        # Linux versions of the three Objective-C++ features are added in step 3
-        # of docs/port_plan/linux.md; resources are staged in step 4.
-        add_executable(LibertyRecomp ${GTA4_RECOMP_APP_SOURCES})
+        # Portable versions of the three Objective-C++ features. Resources are
+        # staged in step 4 of docs/port_plan/linux.md.
+        add_executable(LibertyRecomp
+            ${GTA4_RECOMP_APP_SOURCES}
+            src/achievement_bridge_none.cpp
+            src/input/user_music_player_none.cpp
+            src/network/gta4_microphone_permission_none.cpp
+        )
     endif()
 
     # The startup registrar is one very large straight-line function. Avoid

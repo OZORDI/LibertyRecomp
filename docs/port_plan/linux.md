@@ -60,7 +60,7 @@ legacy host on Linux (not yet exercised). A fresh `linux-release` configure
 contains only SDK targets; `gta4-recomp` still defines no executable on Linux
 until step 2.
 
-## 2. Linux executable target (done, links after step 3)
+## 2. Linux executable target (done)
 
 `gta4-recomp/CMakeLists.txt` defines the executable only inside
 `if(APPLE AND LIBERTY_RECOMP_TARGET_PLATFORM STREQUAL "desktop")`. Extend the
@@ -106,7 +106,7 @@ beyond the plan:
   copied `librexruntime` and `libTracyClient` next to the host only on Apple.
   It now does so on all Unix platforms, because the host's RPATH is `$ORIGIN`.
 
-## 3. Linux versions of the three Objective-C++ features
+## 3. Linux versions of the three Objective-C++ features (v1 done)
 
 | Feature | Interface | Linux v1 | Later |
 |---|---|---|---|
@@ -115,6 +115,14 @@ beyond the plan:
 | User music player | `input/user_music_player.h` (pimpl; used by `gta4_app.cpp:803-808` and `gta4_input_hooks.cpp`) | stub with `HasTracks() == false` | SDL3 audio with the bundled FFmpeg (`.mp3`, `.flac`, `.wav`, `.m4a`, `.aac`, `.aiff`) |
 
 CMake selects the `.mm` file on Apple and the `.cpp` file elsewhere.
+
+Result: `src/achievement_bridge_none.cpp`,
+`src/network/gta4_microphone_permission_none.cpp` and
+`src/input/user_music_player_none.cpp` are built on Linux. `LibertyRecomp`
+links, and `out/build/linux-release/LibertyRecomp/` contains the executable
+(RUNPATH `$ORIGIN`), `librexruntime.so`, `libTracyClient.so` and both GPU
+plugins; `ldd` resolves every dependency. `shaders/vulkan-temporal.bin` is
+staged only when FSR 3 or DLSS is enabled, which matches macOS.
 
 ## 4. Resource layout without an app bundle
 
