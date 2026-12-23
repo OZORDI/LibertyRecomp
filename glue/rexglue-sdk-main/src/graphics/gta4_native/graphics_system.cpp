@@ -129,6 +129,10 @@ REXCVAR_DEFINE_STRING(gta4_depth_handoff_transport, "buffer", "GTA IV/Graphics/N
                       "experimental attachment load/store preservation")
     .allowed({"buffer", "attachment"});
 
+REXCVAR_DEFINE_BOOL(gta4_native_texture_view_swizzle, false, "GTA IV/Graphics/Native Renderer",
+                    "Apply the guest texture fetch swizzle in ordinary image views on devices "
+                    "that support it. Off keeps the identity views used under MoltenVK");
+
 REXCVAR_DEFINE_BOOL(gta4_trace_startup_content, false, "GTA IV/Diagnostics",
                     "Probe every rendered startup frame through the legal and loading screens");
 REXCVAR_DEFINE_BOOL(
@@ -15887,9 +15891,11 @@ Gta4NativeGraphicsSystem::NativeTextureImage* Gta4NativeGraphicsSystem::GetOrCre
     view_info.components.b = VK_COMPONENT_SWIZZLE_ONE;
     view_info.components.a = VK_COMPONENT_SWIZZLE_R;
   } else if (vulkan_device->properties().portabilitySubset ||
-             !vulkan_device->properties().imageViewFormatSwizzle) {
-    // Ordinary native portability views deliberately retain the established
-    // identity policy even when font-only swizzle support is enabled.
+             !vulkan_device->properties().imageViewFormatSwizzle ||
+             !REXCVAR_GET(gta4_native_texture_view_swizzle)) {
+    // Ordinary native views retain the established identity policy, which the
+    // renderer was tuned against on MoltenVK, even when font-only swizzle
+    // support is enabled. Desktop Vulkan follows it by default.
     host_swizzle = xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA;
     view_info.components = {VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
                             VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY};

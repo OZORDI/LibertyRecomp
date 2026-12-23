@@ -163,7 +163,7 @@ atlases and touch icons have no fallback.
   `REXGLUE_ENABLE_FIDELITYFX=ON` (OFF by default); DLSS and XeSS only with
   their SDKs.
 
-## 6. First-run milestones (1–3 and 5 done on xenos; 4 open)
+## 6. First-run milestones (done)
 
 1. The window opens and the setup dialog appears. The data root is
    `$XDG_DATA_HOME/LibertyRecomp`, falling back to
@@ -190,6 +190,22 @@ and input. No code changes were needed. Notes:
   `--diagnostics_categories=...`). `--log_file` alone has no effect.
 - Some separator characters in the setup dialog's detection line render as
   `?`: a glyph is missing from the dialog font. This is cosmetic.
+
+Milestone 4 (`--gpu_plugin=gta4-native`, RADV) first showed some lights in blue.
+On a portability device (MoltenVK) the renderer builds ordinary texture views
+with identity swizzles. On desktop Vulkan it took the other branch and applied
+the guest fetch swizzle in the view as well. That swapped red and blue on
+32-bit ARGB textures with swizzle `0x60A` (BGRA): night emissives, vehicle
+badges, hair, water and `gta_im`. Desktop Vulkan now keeps the identity views
+too (`src/graphics/gta4_native/graphics_system.cpp`). The new
+`--gta4_native_texture_view_swizzle` flag restores the old branch for
+comparison. With the fix, the lights look right and in-game play works on
+`gta4-native`. Windows and any other non-portability Vulkan device would have
+hit the same bug.
+
+`--diagnostics` on `gta4-native` turns on every trace and writes about 5 MB of
+log per second. The log file rotates at 21 × 5 MB, but stdout gets the same
+volume with no limit. Use `--diagnostics_categories` to narrow it.
 
 Likely problem areas: the code model (step 0.4), the 4 GB guest memory mapping,
 the SIGSEGV-based MMIO handler, and Vulkan capability checks on RADV.
