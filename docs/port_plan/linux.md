@@ -40,7 +40,7 @@ Result: both plugins, `librexruntime.so` and `libTracyClient.so` build into
 `glue/rexglue-sdk-main/out/linux-amd64/` (previously `out/linux-/`, because the
 processor was empty).
 
-## 1. Route Linux desktop builds to the Graine consumer
+## 1. Route Linux desktop builds to the Graine consumer (done)
 
 1. In the top-level `CMakeLists.txt` (lines 27-32), generalize
    `LIBERTY_RECOMP_GRAINE_MAC` into a consumer switch that is ON for Apple
@@ -52,6 +52,13 @@ processor was empty).
    curl, OpenSSL and zlib.
 
 Done when: `cmake --preset linux-release` configures only `glue/`.
+
+Result: the top-level `CMakeLists.txt` now sets `LIBERTY_RECOMP_GRAINE_CONSUMER`
+for macOS and Linux desktop builds (`LIBERTY_RECOMP_GRAINE_MAC` remains for the
+macOS toolchain check only). `-DLIBERTY_RECOMP_LEGACY_HOST=ON` restores the
+legacy host on Linux (not yet exercised). A fresh `linux-release` configure
+contains only SDK targets; `gta4-recomp` still defines no executable on Linux
+until step 2.
 
 ## 2. Linux executable target
 
