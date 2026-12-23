@@ -12,7 +12,15 @@ endif()
 
 include(generated/sources.cmake)
 
-if(APPLE AND LIBERTY_RECOMP_TARGET_PLATFORM STREQUAL "desktop")
+# Desktop executable: a macOS app bundle, or a plain Linux executable with its
+# runtime, GPU plugins and resources beside it (docs/port_plan/linux.md).
+set(GTA4_RECOMP_DESKTOP_APP OFF)
+if(LIBERTY_RECOMP_TARGET_PLATFORM STREQUAL "desktop" AND
+   (APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+    set(GTA4_RECOMP_DESKTOP_APP ON)
+endif()
+
+if(GTA4_RECOMP_DESKTOP_APP)
     find_package(Python3 3.10 REQUIRED COMPONENTS Interpreter)
     find_package(CURL REQUIRED)
     find_package(OpenSSL 3.0 REQUIRED COMPONENTS Crypto)
@@ -132,12 +140,11 @@ if(APPLE AND LIBERTY_RECOMP_TARGET_PLATFORM STREQUAL "desktop")
                 generated/gta4_recomp.56.cpp generated/gta4_recomp.57.cpp generated/gta4_recomp.65.cpp
         VERBATIM)
 
-    add_executable(LibertyRecomp MACOSX_BUNDLE
+    set(GTA4_RECOMP_APP_SOURCES
         "${scene_procedures}"
         "${scene_triangle_writers}"
         "${scene_screen_dispatch}"
         "${scene_target_passes}"
-        "${LIBERTY_DESKTOP_ICON}"
         src/main.cpp
         src/gta4_app.cpp
         src/gta4_frontend_hooks.cpp
@@ -171,7 +178,6 @@ if(APPLE AND LIBERTY_RECOMP_TARGET_PLATFORM STREQUAL "desktop")
         src/install/gta4_source_inspector.cpp
         src/legal_screen_trace.cpp
         src/rpf_button_prompts.cpp
-        src/achievement_bridge_gc.mm
         src/input/text_chat_dialog.cpp
         src/input/context_touch_controls.cpp
         src/input/context_touch_context.cpp
@@ -184,18 +190,35 @@ if(APPLE AND LIBERTY_RECOMP_TARGET_PLATFORM STREQUAL "desktop")
         src/input/context_touch_activity_layout.cpp
         src/input/context_touch_overlay.cpp
         src/gta4_touch_guest_hooks.cpp
-        src/input/user_music_player.mm
         src/network/community_multiplayer.cpp
-        src/network/gta4_microphone_permission.mm
         src/network/gta4_voice_audio.cpp
         "${CMAKE_CURRENT_SOURCE_DIR}/../thirdparty/crypto/rijndael-alg-fst.c"
-        "${LIBERTY_GC_MACOS_ENTITLEMENTS}"
-        ${LIBERTY_BUTTON_PROMPT_RESOURCES}
-        ${LIBERTY_VECTOR_FONT_RESOURCES}
-        ${LIBERTY_TOUCH_ICON_RESOURCES}
-        ${LIBERTY_RPF_AES_KEY_RESOURCES}
         ${GENERATED_SOURCES}
     )
+
+    if(APPLE)
+        add_executable(LibertyRecomp MACOSX_BUNDLE
+            ${GTA4_RECOMP_APP_SOURCES}
+            "${LIBERTY_DESKTOP_ICON}"
+            src/achievement_bridge_gc.mm
+            src/input/user_music_player.mm
+            src/network/gta4_microphone_permission.mm
+            "${LIBERTY_GC_MACOS_ENTITLEMENTS}"
+            ${LIBERTY_BUTTON_PROMPT_RESOURCES}
+            ${LIBERTY_VECTOR_FONT_RESOURCES}
+            ${LIBERTY_TOUCH_ICON_RESOURCES}
+            ${LIBERTY_RPF_AES_KEY_RESOURCES}
+        )
+    else()
+        # Portable versions of the three Objective-C++ features. Resources are
+        # staged in step 4 of docs/port_plan/linux.md.
+        add_executable(LibertyRecomp
+            ${GTA4_RECOMP_APP_SOURCES}
+            src/achievement_bridge_none.cpp
+            src/input/user_music_player_none.cpp
+            src/network/gta4_microphone_permission_none.cpp
+        )
+    endif()
 
     # The startup registrar is one very large straight-line function. Avoid
     # optimizer memory/swap spikes for that file only; all gameplay translation
@@ -203,13 +226,15 @@ if(APPLE AND LIBERTY_RECOMP_TARGET_PLATFORM STREQUAL "desktop")
     set_property(SOURCE generated/gta4_register.cpp APPEND PROPERTY COMPILE_OPTIONS
         "$<$<CONFIG:Release>:-O0>")
 
-    set_source_files_properties(
-        src/achievement_bridge_gc.mm
-        src/network/gta4_microphone_permission.mm
-        src/input/user_music_player.mm
-        PROPERTIES
-        COMPILE_OPTIONS "-fobjc-arc"
-    )
+    if(APPLE)
+        set_source_files_properties(
+            src/achievement_bridge_gc.mm
+            src/network/gta4_microphone_permission.mm
+            src/input/user_music_player.mm
+            PROPERTIES
+            COMPILE_OPTIONS "-fobjc-arc"
+        )
+    endif()
 
     target_include_directories(LibertyRecomp PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -257,10 +282,18 @@ if(APPLE AND LIBERTY_RECOMP_TARGET_PLATFORM STREQUAL "desktop")
     foreach(arch IN LISTS scene_archs)
         string(REPLACE "arm64" "aarch64" rust_arch "${arch}")
         set(obj "${CMAKE_CURRENT_BINARY_DIR}/scene_view_${arch}.o")
+        if(APPLE)
+            set(scene_rust_launcher "${CMAKE_COMMAND}" -E env
+                "MACOSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}")
+            set(scene_rust_target "${rust_arch}-apple-darwin")
+        else()
+            set(scene_rust_launcher)
+            set(scene_rust_target "${rust_arch}-unknown-linux-gnu")
+        endif()
         add_custom_command(OUTPUT "${obj}"
-            COMMAND "${CMAKE_COMMAND}" -E env "MACOSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}"
+            COMMAND ${scene_rust_launcher}
                 "${scene_rustc}" --edition=2024 --crate-type=lib --emit=obj -C opt-level=3 -C panic=abort
-                --target "${rust_arch}-apple-darwin" "${scene_rust_src}" -o "${obj}"
+                --target "${scene_rust_target}" "${scene_rust_src}" -o "${obj}"
             DEPENDS "${scene_rust_src}" "${scene_upstream}/viewports.rs" "${scene_upstream}/grcviewport.rs"
             VERBATIM)
         list(APPEND scene_objects "${obj}")
@@ -284,24 +317,108 @@ if(APPLE AND LIBERTY_RECOMP_TARGET_PLATFORM STREQUAL "desktop")
         SDL3::SDL3
         utf8cpp
         z
-        "-framework AVFoundation"
-        "-framework GameKit"
     )
-
-    include("${LIBERTY_RECOMP_WORKSPACE_ROOT}/tools/metal/MetalShaderArchive.cmake")
-    liberty_add_metal_shader_archive(LibertyRecomp "${LIBERTY_RECOMP_WORKSPACE_ROOT}")
-    liberty_stage_vulkan_temporal_archive(LibertyRecomp)
-
-    get_property(LIBERTY_METAL_PASS_LIBRARY GLOBAL PROPERTY REX_METAL_PASSES_LIBRARY)
-    if(LIBERTY_METAL_PASS_LIBRARY)
-        set_source_files_properties("${LIBERTY_METAL_PASS_LIBRARY}" PROPERTIES
-            GENERATED TRUE MACOSX_PACKAGE_LOCATION "Resources/metal")
-        target_sources(LibertyRecomp PRIVATE "${LIBERTY_METAL_PASS_LIBRARY}")
-        add_dependencies(LibertyRecomp rexui_metal_passes)
-        set_property(TARGET LibertyRecomp APPEND PROPERTY LINK_DEPENDS "${LIBERTY_METAL_PASS_LIBRARY}")
+    if(APPLE)
+        target_link_libraries(LibertyRecomp PRIVATE
+            "-framework AVFoundation"
+            "-framework GameKit"
+        )
     endif()
 
-    rexglue_configure_target(LibertyRecomp GPU_PLUGINS xenos gta4-native gta4-metal)
+    if(APPLE)
+        include("${LIBERTY_RECOMP_WORKSPACE_ROOT}/tools/metal/MetalShaderArchive.cmake")
+        liberty_add_metal_shader_archive(LibertyRecomp "${LIBERTY_RECOMP_WORKSPACE_ROOT}")
+    endif()
+    liberty_stage_vulkan_temporal_archive(LibertyRecomp)
+
+    if(APPLE)
+        get_property(LIBERTY_METAL_PASS_LIBRARY GLOBAL PROPERTY REX_METAL_PASSES_LIBRARY)
+        if(LIBERTY_METAL_PASS_LIBRARY)
+            set_source_files_properties("${LIBERTY_METAL_PASS_LIBRARY}" PROPERTIES
+                GENERATED TRUE MACOSX_PACKAGE_LOCATION "Resources/metal")
+            target_sources(LibertyRecomp PRIVATE "${LIBERTY_METAL_PASS_LIBRARY}")
+            add_dependencies(LibertyRecomp rexui_metal_passes)
+            set_property(TARGET LibertyRecomp APPEND PROPERTY LINK_DEPENDS "${LIBERTY_METAL_PASS_LIBRARY}")
+        endif()
+
+        rexglue_configure_target(LibertyRecomp GPU_PLUGINS xenos gta4-native gta4-metal)
+    else()
+        # gta4-metal is built only on Apple platforms.
+        rexglue_configure_target(LibertyRecomp GPU_PLUGINS xenos gta4-native)
+        set_target_properties(LibertyRecomp PROPERTIES
+            OUTPUT_NAME "LibertyRecomp"
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/LibertyRecomp"
+        )
+
+        # Stage the bundle resources beside the executable. Each file's
+        # MACOSX_PACKAGE_LOCATION ("Resources/<dir>") names its place in the
+        # macOS bundle; Linux uses the same layout under resources/ (see
+        # src/gta4_resource_paths.h).
+        set(GTA4_RECOMP_LINUX_RESOURCES
+            ${LIBERTY_BUTTON_PROMPT_RESOURCES}
+            ${LIBERTY_VECTOR_FONT_RESOURCES}
+            ${LIBERTY_TOUCH_ICON_RESOURCES}
+            ${LIBERTY_RPF_AES_KEY_RESOURCES}
+        )
+        set(GTA4_RECOMP_RESOURCE_COMMANDS)
+        foreach(resource IN LISTS GTA4_RECOMP_LINUX_RESOURCES)
+            get_source_file_property(resource_location "${resource}" MACOSX_PACKAGE_LOCATION)
+            if(NOT resource_location MATCHES "^Resources(/|$)")
+                message(FATAL_ERROR "No bundle location for resource ${resource}")
+            endif()
+            string(REGEX REPLACE "^Resources" "resources" resource_location "${resource_location}")
+            set(resource_dir "$<TARGET_FILE_DIR:LibertyRecomp>/${resource_location}")
+            list(APPEND GTA4_RECOMP_RESOURCE_COMMANDS
+                COMMAND "${CMAKE_COMMAND}" -E make_directory "${resource_dir}"
+                COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${resource}" "${resource_dir}/")
+        endforeach()
+        add_custom_command(TARGET LibertyRecomp POST_BUILD
+            ${GTA4_RECOMP_RESOURCE_COMMANDS}
+            COMMENT "Staging LibertyRecomp resources..."
+            VERBATIM)
+        # Restage when only a resource changes, as the macOS bundle does.
+        set_property(TARGET LibertyRecomp APPEND PROPERTY LINK_DEPENDS
+            ${GTA4_RECOMP_LINUX_RESOURCES})
+
+        # Install (component LibertyRecomp):
+        #   <prefix>/lib/LibertyRecomp/  the staged folder: executable, SDK
+        #                                libraries ($ORIGIN RUNPATH), resources/
+        #   <prefix>/bin/LibertyRecomp   symlink to the executable, which finds
+        #                                its folder through /proc/self/exe
+        #   <prefix>/share/applications and share/icons/hicolor
+        # The game keeps all mutable data under $XDG_DATA_HOME/LibertyRecomp,
+        # so the prefix may be read-only.
+        include(GNUInstallDirs)
+        set(GTA4_RECOMP_INSTALL_DIR "${CMAKE_INSTALL_LIBDIR}/LibertyRecomp")
+        set(GTA4_RECOMP_APP_ID "io.github.ozordi.libertyrecomp")
+        install(DIRECTORY "${CMAKE_BINARY_DIR}/LibertyRecomp/"
+            DESTINATION "${GTA4_RECOMP_INSTALL_DIR}"
+            USE_SOURCE_PERMISSIONS
+            COMPONENT LibertyRecomp
+            PATTERN "logs" EXCLUDE)
+        file(RELATIVE_PATH GTA4_RECOMP_BIN_LINK
+            "/prefix/${CMAKE_INSTALL_BINDIR}"
+            "/prefix/${GTA4_RECOMP_INSTALL_DIR}/LibertyRecomp")
+        install(CODE "
+            set(_gta4_bin \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_BINDIR}\")
+            file(MAKE_DIRECTORY \"\${_gta4_bin}\")
+            message(STATUS \"Installing: \${_gta4_bin}/LibertyRecomp -> ${GTA4_RECOMP_BIN_LINK}\")
+            file(CREATE_LINK \"${GTA4_RECOMP_BIN_LINK}\" \"\${_gta4_bin}/LibertyRecomp\" SYMBOLIC)
+            " COMPONENT LibertyRecomp)
+        install(FILES
+            "${LIBERTY_RECOMP_WORKSPACE_ROOT}/LibertyRecomp/res/linux/${GTA4_RECOMP_APP_ID}.desktop"
+            DESTINATION "${CMAKE_INSTALL_DATADIR}/applications"
+            COMPONENT LibertyRecomp)
+        foreach(icon_size 16 24 32 48 64 128 256 512)
+            install(FILES
+                "${LIBERTY_RECOMP_WORKSPACE_ROOT}/LibertyRecomp/res/icons/png/${icon_size}.png"
+                DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/${icon_size}x${icon_size}/apps"
+                RENAME "${GTA4_RECOMP_APP_ID}.png"
+                COMPONENT LibertyRecomp)
+        endforeach()
+    endif()
+
+    if(APPLE)
 
     # rexglue_configure_target stages the Vulkan loader and its companion
     # runtime from the selected SDK.  MoltenVK itself is built from the
@@ -397,6 +514,7 @@ if(APPLE AND LIBERTY_RECOMP_TARGET_PLATFORM STREQUAL "desktop")
             "$<TARGET_BUNDLE_DIR:LibertyRecomp>" --arch "${CMAKE_OSX_ARCHITECTURES}"
         COMMENT "Verifying macOS runtime closure, architecture, minimum OS, and signature..."
         VERBATIM)
+    endif()  # APPLE bundle packaging
 else()
     add_library(gta4_recomp INTERFACE)
     target_include_directories(gta4_recomp INTERFACE

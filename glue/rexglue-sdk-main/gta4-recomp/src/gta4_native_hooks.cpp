@@ -23,8 +23,16 @@
 #include <vector>
 
 #include <fmt/format.h>
+#if defined(__APPLE__)
 #include <os/clock.h>
 #include <os/os_sync_wait_on_address.h>
+#elif defined(__linux__)
+#include <climits>
+#include <ctime>
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 #include <xxhash.h>
 
 #include <rex/cvar.h>
@@ -7796,10 +7804,42 @@ constexpr uint32_t kSwapsRetiredOffset = 16552;
 constexpr uint64_t kSwapWaitSliceNs = 1'000'000;
 constexpr auto kSwapWaitCallBound = std::chrono::milliseconds(8);
 
+// Wait on / wake a 4-byte-aligned word. WaitOnWord returns 0 when woken or when
+// the word no longer holds `expected`, and -1 with errno set otherwise
+// (ETIMEDOUT and EINTR are the expected failures).
+#if defined(__APPLE__)
+void WakeAllOnWord(void* word) {
+  os_sync_wake_by_address_all(word, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_NONE);
+}
+
+int WaitOnWord(uint32_t* word, uint32_t expected, uint64_t timeout_ns) {
+  return os_sync_wait_on_address_with_timeout(word, expected, sizeof(expected),
+                                              OS_SYNC_WAIT_ON_ADDRESS_NONE,
+                                              OS_CLOCK_MACH_ABSOLUTE_TIME, timeout_ns) < 0
+             ? -1
+             : 0;
+}
+#elif defined(__linux__)
+// Shared (non-private) futex operations: guest memory is a shared mapping, and
+// a shared futex is keyed by the backing page rather than the virtual address.
+void WakeAllOnWord(void* word) {
+  syscall(SYS_futex, word, FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
+}
+
+int WaitOnWord(uint32_t* word, uint32_t expected, uint64_t timeout_ns) {
+  const timespec timeout{static_cast<time_t>(timeout_ns / 1'000'000'000),
+                         static_cast<long>(timeout_ns % 1'000'000'000)};
+  if (syscall(SYS_futex, word, FUTEX_WAIT, expected, &timeout, nullptr, 0) == 0) return 0;
+  return errno == EAGAIN ? 0 : -1;  // EAGAIN: the word already changed
+}
+#else
+#error "WaitOnWord/WakeAllOnWord need a platform implementation"
+#endif
+
 void WakeSwapRetirementWaiters(uint8_t* base, uint32_t device) {
   void* word = GuestPointer(base, device + kSwapsRetiredOffset);
   if (reinterpret_cast<uintptr_t>(word) % sizeof(uint32_t) == 0)
-    os_sync_wake_by_address_all(word, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_NONE);
+    WakeAllOnWord(word);
 }
 
 void WaitForSwapRetirement(uint8_t* base, uint32_t device) {
@@ -7816,9 +7856,7 @@ void WaitForSwapRetirement(uint8_t* base, uint32_t device) {
     const uint32_t raw = __atomic_load_n(word, __ATOMIC_ACQUIRE);
     if (LoadU32(base, device + 16544) - __builtin_bswap32(raw) < 2) return;
     if (std::chrono::steady_clock::now() >= deadline) return;
-    if (os_sync_wait_on_address_with_timeout(word, raw, sizeof(raw), OS_SYNC_WAIT_ON_ADDRESS_NONE,
-                                             OS_CLOCK_MACH_ABSOLUTE_TIME, kSwapWaitSliceNs) < 0 &&
-        errno != ETIMEDOUT && errno != EINTR)
+    if (WaitOnWord(word, raw, kSwapWaitSliceNs) < 0 && errno != ETIMEDOUT && errno != EINTR)
       std::this_thread::sleep_for(std::chrono::microseconds(100));  // never degrade to a spin
   }
 }

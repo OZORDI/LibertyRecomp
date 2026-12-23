@@ -24,18 +24,30 @@ project("LibertyRecomp-ALL")
 # Reproduce the source fixes carried for pinned upstream dependencies.
 liberty_apply_dependency_patches("${CMAKE_CURRENT_SOURCE_DIR}")
 
+# Desktop builds of the Graine RexGlue consumer (glue/rexglue-sdk-main/gta4-recomp).
+# macOS always builds it. Linux builds it by default; the legacy LibertyRecomp host
+# (LibertyRecomp/ + LibertyRecompLib/) can still be selected there. See
+# docs/port_plan/linux.md.
+option(LIBERTY_RECOMP_LEGACY_HOST
+    "Linux: build the legacy LibertyRecomp host instead of the Graine consumer" OFF)
+
 set(LIBERTY_RECOMP_GRAINE_MAC OFF)
-if(APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS" AND
-   (NOT DEFINED LIBERTY_RECOMP_TARGET_PLATFORM OR
-    LIBERTY_RECOMP_TARGET_PLATFORM STREQUAL "desktop"))
-    set(LIBERTY_RECOMP_GRAINE_MAC ON)
+set(LIBERTY_RECOMP_GRAINE_CONSUMER OFF)
+if(NOT DEFINED LIBERTY_RECOMP_TARGET_PLATFORM OR
+   LIBERTY_RECOMP_TARGET_PLATFORM STREQUAL "desktop")
+    if(APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+        set(LIBERTY_RECOMP_GRAINE_MAC ON)
+        set(LIBERTY_RECOMP_GRAINE_CONSUMER ON)
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT LIBERTY_RECOMP_LEGACY_HOST)
+        set(LIBERTY_RECOMP_GRAINE_CONSUMER ON)
+    endif()
 endif()
 
 if(LIBERTY_RECOMP_GRAINE_MAC)
     include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CheckMacOSToolchain.cmake")
 endif()
 
-if(NOT LIBERTY_RECOMP_GRAINE_MAC)
+if(NOT LIBERTY_RECOMP_GRAINE_CONSUMER)
     add_compile_definitions(FMT_USE_CONSTEVAL=0)
 endif()
 
@@ -178,12 +190,12 @@ endif()
 
 option(USE_REXGLUE_RUNTIME "Use RexGlue SDK for runtime infrastructure" ON)
 
-if(LIBERTY_RECOMP_GRAINE_MAC)
+if(LIBERTY_RECOMP_GRAINE_CONSUMER)
     if(NOT USE_REXGLUE_RUNTIME)
-        message(FATAL_ERROR "The macOS build requires the Graine RexGlue runtime")
+        message(FATAL_ERROR "The Graine consumer build requires the Graine RexGlue runtime")
     endif()
 
-    message(STATUS "macOS: building the pure Graine RexGlue consumer")
+    message(STATUS "${CMAKE_SYSTEM_NAME}: building the pure Graine RexGlue consumer")
     add_subdirectory("glue")
     return()
 endif()

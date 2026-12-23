@@ -1,4 +1,5 @@
 #include "rpf_button_prompts.h"
+#include "gta4_resource_paths.h"
 
 #include <algorithm>
 #include <array>
@@ -457,8 +458,8 @@ std::string SelectVariant() {
 }
 
 std::optional<std::filesystem::path> FindAsset(std::string_view variant) {
-  const auto executable_assets = rex::filesystem::GetExecutableFolder().parent_path() /
-                                 "Resources" / "button_prompts" / variant / "buttons_360.xtd";
+  const auto executable_assets = gta4::BundledResourceRoot() / "button_prompts" / variant /
+                                 "buttons_360.xtd";
   std::error_code error;
   if (std::filesystem::is_regular_file(executable_assets, error)) {
     return executable_assets;
@@ -475,7 +476,7 @@ std::optional<std::filesystem::path> FindAsset(std::string_view variant) {
 std::optional<std::vector<uint8_t>> LoadKey(const std::filesystem::path& game_data_root) {
   const std::array candidates = {
       game_data_root.parent_path() / "aes_key.bin", game_data_root / "aes_key.bin",
-      rex::filesystem::GetExecutableFolder().parent_path() / "Resources" / "aes_key.bin"};
+      gta4::BundledResourceRoot() / "aes_key.bin"};
   for (const auto& candidate : candidates) {
     auto key = ReadFile(candidate);
     if (key && key->size() == 32) {

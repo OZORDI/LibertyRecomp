@@ -1,4 +1,5 @@
 #include "gta4_renderer_policy.h"
+#include "gta4_resource_paths.h"
 #include "gta4_app.h"
 #include "gta4_present_mode_policy.h"
 #include "gta4_streaming_hooks.h"
@@ -1103,7 +1104,7 @@ void GTA4App::TitleProfileSyncWorkerMain() {
 void GTA4App::OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) {
   gta4::game_center::Initialize();
   // A touch-icons folder beside the user config overrides bundled icons by id.
-  const auto resources = rex::filesystem::GetExecutableFolder().parent_path() / "Resources";
+  const auto resources = gta4::BundledResourceRoot();
   context_touch_overlay_ =
       std::make_unique<gta4::input::ContextTouchOverlay>(
           drawer, immediate_drawer(),

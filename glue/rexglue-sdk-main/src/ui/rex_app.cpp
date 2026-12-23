@@ -188,10 +188,11 @@ bool ReXApp::SetupEnvironment() {
                                         log_level_str, category_levels);
   if (log_file_cvar.empty()) {
     log_config.app_name = std::string(GetName());
-#if REX_PLATFORM_MAC
+#if REX_PLATFORM_MAC || REX_PLATFORM_LINUX
     // A macOS bundle's Contents/MacOS directory is code-signing territory.
     // Runtime logs placed there make a subsequent incremental build fail to
-    // seal the bundle.  Keep mutable diagnostics with the rest of the title's
+    // seal the bundle.  On Linux an installed executable usually lives in a
+    // read-only prefix.  Keep mutable diagnostics with the rest of the title's
     // user data instead.
     log_config.log_dir = (user_dir / "logs").string();
 #else

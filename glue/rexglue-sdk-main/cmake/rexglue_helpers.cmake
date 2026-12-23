@@ -166,6 +166,31 @@ function(rexglue_apply_target_settings target_name)
     endif()
 endfunction()
 
+# _rexglue_use_origin_rpath(<target>) - Linux only. Give an SDK shared library
+# built in this tree the RUNPATH $ORIGIN. The SDK writes its libraries to an
+# output folder outside the consumer's build tree, where
+# CMAKE_BUILD_RPATH_USE_ORIGIN does not apply, so their RUNPATH would
+# otherwise be an absolute build path. The libraries depend only on each
+# other, so $ORIGIN resolves both in that folder and in the copies staged
+# next to the host. Imported targets from an installed SDK are left alone.
+function(_rexglue_use_origin_rpath target_name)
+    if(NOT (UNIX AND NOT APPLE) OR NOT TARGET ${target_name})
+        return()
+    endif()
+    get_target_property(_aliased ${target_name} ALIASED_TARGET)
+    if(_aliased)
+        set(target_name ${_aliased})
+    endif()
+    get_target_property(_imported ${target_name} IMPORTED)
+    if(_imported)
+        return()
+    endif()
+    set_target_properties(${target_name} PROPERTIES
+        INSTALL_RPATH "$ORIGIN"
+        BUILD_WITH_INSTALL_RPATH ON
+    )
+endfunction()
+
 #==========================================================
 # rexglue_configure_target(<target>) - Host application
 #
@@ -246,12 +271,15 @@ function(rexglue_configure_target target_name)
             VERBATIM)
     endif()
 
-    if(APPLE)
+    if(UNIX)
         # TARGET_RUNTIME_DLLS doesn't reliably enumerate imported dylibs in the
         # installed-SDK consumer case, so stage the known shared runtime pieces
-        # explicitly next to the host binary.
+        # explicitly next to the host binary. Linux needs the same copy: the
+        # host's RPATH is $ORIGIN, while the SDK builds its shared libraries
+        # into a separate output directory.
         foreach(_runtime_target rex::runtime TracyClient)
             if(TARGET ${_runtime_target})
+                _rexglue_use_origin_rpath(${_runtime_target})
                 add_custom_command(TARGET ${target_name} POST_BUILD
                     COMMAND ${CMAKE_COMMAND} -E copy_if_different
                         $<TARGET_FILE:${_runtime_target}>
@@ -271,6 +299,7 @@ function(rexglue_configure_target target_name)
         if(TARGET rexgpu-${_plugin})
             set(_plugin_target rexgpu-${_plugin})
             add_dependencies(${target_name} ${_plugin_target})
+            _rexglue_use_origin_rpath(${_plugin_target})
         elseif(TARGET rex::gpu-${_plugin})
             set(_plugin_target rex::gpu-${_plugin})
         else()

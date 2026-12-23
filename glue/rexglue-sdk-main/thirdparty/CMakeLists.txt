@@ -196,6 +196,12 @@ target_compile_options(snappy PRIVATE -w)
 if(APPLE AND IS_ARM64)
     target_compile_options(snappy PRIVATE -march=armv8-a+crc)
 endif()
+# snappy.cc uses _mm256_* under `#if defined(__AVX__)` but only includes
+# <immintrin.h> when it detects SSSE3/BMI2. x86-64 builds with -march=sandybridge
+# define __AVX__, so provide the header explicitly.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
+    target_compile_options(snappy PRIVATE -include immintrin.h)
+endif()
 
 #=============================================================================
 # utfcpp - UTF-8 string library (header-only)
@@ -345,6 +351,10 @@ if(REXGLUE_USE_VULKAN)
 
     # Set policy minimum for older glslang versions with outdated cmake_minimum_required
     set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE STRING "" FORCE)
+    # glslang still calls find_package(PythonInterp). vcpkg's find_package macro
+    # carries the top-level CMP0148=NEW policy, which hides CMake's legacy module,
+    # so provide a FindPython3-based shim for that call.
+    list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../cmake/compat")
     add_subdirectory(glslang)
     # Create alias for older glslang versions that don't provide it
     if(NOT TARGET glslang::SPIRV)

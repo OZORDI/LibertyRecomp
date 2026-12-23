@@ -34,7 +34,25 @@ if(NOT _VCPKG_LINUX_CLANG_TOOLCHAIN)
     set(CMAKE_CXX_COMPILER clang++)
     SET(CMAKE_ASM_COMPILER clang)
 
-    # Pick target architecture for clang
+    # Pick target architecture for clang.
+    # Only vcpkg's port builds pass VCPKG_TARGET_ARCHITECTURE. For the top-level
+    # configure, derive it from the triplet (so the linux-arm64-* presets target
+    # aarch64 even on an x86-64 host), then from the host. Otherwise setting
+    # CMAKE_SYSTEM_NAME below makes CMake treat the build as a cross build and
+    # leave CMAKE_SYSTEM_PROCESSOR empty, which silently disables architecture
+    # checks such as the SDK's x86-64 -mcmodel=large selection.
+    # Approach from OZORDI/LibertyRecomp PR #11.
+    if(NOT VCPKG_TARGET_ARCHITECTURE AND VCPKG_TARGET_TRIPLET MATCHES "^([^-]+)-")
+        set(VCPKG_TARGET_ARCHITECTURE "${CMAKE_MATCH_1}")
+    endif()
+    if(NOT VCPKG_TARGET_ARCHITECTURE)
+        if(CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+            set(VCPKG_TARGET_ARCHITECTURE x64)
+        elseif(CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+            set(VCPKG_TARGET_ARCHITECTURE arm64)
+        endif()
+    endif()
+
     if(VCPKG_TARGET_ARCHITECTURE STREQUAL "x64")
         set(CMAKE_SYSTEM_PROCESSOR x86_64 CACHE STRING "")
         set(CLANG_TARGET x86_64-unknown-linux-gnu)
@@ -47,6 +65,10 @@ if(NOT _VCPKG_LINUX_CLANG_TOOLCHAIN)
     elseif(VCPKG_TARGET_ARCHITECTURE STREQUAL "arm64")
         set(CMAKE_SYSTEM_PROCESSOR aarch64 CACHE STRING "")
         set(CLANG_TARGET aarch64-unknown-linux-gnu)
+    endif()
+    # Last resort for hosts the mapping above does not know.
+    if(NOT CMAKE_SYSTEM_PROCESSOR)
+        set(CMAKE_SYSTEM_PROCESSOR "${CMAKE_HOST_SYSTEM_PROCESSOR}" CACHE STRING "")
     endif()
     if(DEFINED CLANG_TARGET)
         set(CMAKE_C_COMPILER_TARGET ${CLANG_TARGET})
