@@ -255,11 +255,51 @@ Result:
 - `--diagnostics_categories=logging` keeps the general log (about 300 KB for
   half a minute) without the renderer traces.
 
-## 8. CI
+## 8. CI (written; not yet run on GitHub)
 
 - Point the Ubuntu and Arch jobs in `.github/workflows/repository-checks.yml`
   at the new target.
 - Optionally add `build-linux.yml`, modeled on `build-macos.yml`.
+
+Result: the Linux jobs already built the `LibertyRecomp` target, which on
+Linux now means the Graine consumer (step 1), but they lacked its tools.
+
+- `repository-checks.yml`:
+  - Ubuntu job (`linux-debug`):
+    - frees disk space;
+    - installs LLVM 23 from apt.llvm.org, the version tested locally
+      (`ubuntu-24.04` ships only clang 16–18);
+    - adds `libx11-xcb-dev`, `libcurl4-openssl-dev`, `glslang-tools` and
+      `spirv-tools`;
+    - installs DXC v1.10.2611 from Microsoft's GitHub release, pinned by
+      SHA-256.
+  - Arch job: adds `rust`, `glslang`, `spirv-tools` and
+    `directx-shader-compiler`.
+  - Both print the clang, rustc and dxc versions.
+- `build-linux.yml` (new; push to `main`, `beta` or `linux-port`, PRs to
+  `main`, or manual): builds `linux-release` on Ubuntu 24.04 with the same
+  toolchain. It installs the `LibertyRecomp` component with
+  `DESTDIR` and `--prefix /usr`, then checks that:
+  - the executable, the `bin` symlink, `resources/aes_key.bin` and the
+    desktop entry exist;
+  - every binary's RUNPATH is `$ORIGIN` or empty;
+  - `ldd` finds every library.
+
+  It uploads the tree as `LibertyRecomp-linux-x86_64-Release-<sha>.tar.gz`,
+  which extracts over `/`.
+- Tool needs found along the way:
+  - `rustc` for the scene view object (edition 2024, so Rust 1.85 or later);
+  - `glslangValidator` and `spirv-val`, which the shader override compiler
+    requires;
+  - curl and OpenSSL from the game's CMake;
+  - `x11-xcb` through pkg-config in `src/ui`.
+- Verified locally: both files parse as YAML. The verification and
+  packaging script ran against the local build and produced a 39 MB
+  tarball. Its RUNPATH check rejects absolute paths.
+- Not verified: neither workflow has run on GitHub yet, and `origin` is the
+  upstream repository. The `linux-debug` preset has never been built locally
+  (only `linux-release`). Debug builds of the 171 MB of generated code may
+  need more disk or time than the release job.
 
 ## 9. Cleanup
 

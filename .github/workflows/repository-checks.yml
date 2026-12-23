@@ -56,16 +56,42 @@ jobs:
           python-version: '3.12'
       - name: Install current CMake and Ninja
         run: python -m pip install 'cmake>=3.29,<5' ninja
+      - name: Free disk space for the Linux build
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
       - name: Install Linux prerequisites
         if: runner.os == 'Linux'
         run: |
+          # The Graine consumer is tested with LLVM 23; the image only ships 16-18.
+          wget -q https://apt.llvm.org/llvm.sh
+          sudo bash llvm.sh 23
           sudo apt-get update
-          sudo apt-get install -y clang-18 lld-18 build-essential pkg-config curl zip unzip \
-            autoconf automake libtool libgtk-3-dev libx11-dev libxrandr-dev libxcursor-dev \
-            libxi-dev libxinerama-dev libxext-dev libxkbcommon-dev libwayland-dev \
-            wayland-protocols libdecor-0-dev libasound2-dev libpulse-dev libdbus-1-dev \
-            libusb-1.0-0-dev libssl-dev libvulkan-dev nasm
-          echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
+          sudo apt-get install -y build-essential pkg-config curl zip unzip \
+            autoconf automake libtool libgtk-3-dev libx11-dev libx11-xcb-dev libxrandr-dev \
+            libxcursor-dev libxi-dev libxinerama-dev libxext-dev libxkbcommon-dev \
+            libwayland-dev wayland-protocols libdecor-0-dev libasound2-dev libpulse-dev \
+            libdbus-1-dev libusb-1.0-0-dev libssl-dev libcurl4-openssl-dev libvulkan-dev \
+            glslang-tools spirv-tools nasm
+          echo /usr/lib/llvm-23/bin >> "$GITHUB_PATH"
+      - name: Install DXC for the native renderer's shader overrides
+        if: runner.os == 'Linux'
+        run: |
+          # The bundled DXC 1.8 crashes on the Bink shaders (docs/port_plan/linux.md).
+          curl -sSLo "$RUNNER_TEMP/dxc.tar.gz" \
+            https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/linux_dxc_2026_11_25.x86_x64.tar.gz
+          echo "71ee050836a94a9086dd8dfae37c7aa82e7bec55743f4601c3c38d6fb648f005  $RUNNER_TEMP/dxc.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/dxc"
+          tar -xzf "$RUNNER_TEMP/dxc.tar.gz" -C "$RUNNER_TEMP/dxc"
+          echo "$RUNNER_TEMP/dxc/bin" >> "$GITHUB_PATH"
+      - name: Show Linux toolchain versions
+        if: runner.os == 'Linux'
+        run: |
+          clang++ --version
+          rustc --version
+          dxc --version
+          cmake --version
       - name: Install macOS prerequisites
         if: runner.os == 'macOS'
         run: brew install llvm pkg-config openssl@3 vulkan-loader
@@ -99,7 +125,8 @@ jobs:
           pacman -Syu --noconfirm --needed git python cmake ninja clang lld pkgconf curl zip unzip \
             autoconf automake libtool gtk3 libx11 libxrandr libxcursor libxi libxinerama libxext \
             libxkbcommon wayland wayland-protocols libdecor alsa-lib libpulse dbus libusb \
-            openssl vulkan-icd-loader vulkan-headers nasm
+            openssl vulkan-icd-loader vulkan-headers nasm rust glslang spirv-tools \
+            directx-shader-compiler
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -108,6 +135,9 @@ jobs:
           python tools/setup_repo.py
           python tools/setup_repo.py --check
           cmake --version
+          clang++ --version
+          rustc --version
+          dxc --version
       - name: Configure with the system CMake and build
         env:
           VCPKG_BINARY_SOURCES: clear
