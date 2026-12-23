@@ -246,10 +246,12 @@ function(rexglue_configure_target target_name)
             VERBATIM)
     endif()
 
-    if(APPLE)
+    if(UNIX)
         # TARGET_RUNTIME_DLLS doesn't reliably enumerate imported dylibs in the
         # installed-SDK consumer case, so stage the known shared runtime pieces
-        # explicitly next to the host binary.
+        # explicitly next to the host binary. Linux needs the same copy: the
+        # host's RPATH is $ORIGIN, while the SDK builds its shared libraries
+        # into a separate output directory.
         foreach(_runtime_target rex::runtime TracyClient)
             if(TARGET ${_runtime_target})
                 add_custom_command(TARGET ${target_name} POST_BUILD

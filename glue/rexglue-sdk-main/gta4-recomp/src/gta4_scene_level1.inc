@@ -112,9 +112,15 @@ void Report(uint8_t* base) {
   const auto f = [](const auto& value) { return value.load(std::memory_order_relaxed); };
   // Cumulative CPU time of the executing (render) thread, independent of the
   // Level 1 cvar, for same-condition per-frame/per-draw comparisons.
+  // POSIX clock_gettime (rather than Darwin's clock_gettime_nsec_np) so this
+  // also builds on Linux.
+  timespec thread_cpu{};
+  clock_gettime(CLOCK_THREAD_CPUTIME_ID, &thread_cpu);
+  const uint64_t thread_cpu_ns =
+      uint64_t(thread_cpu.tv_sec) * 1'000'000'000ull + uint64_t(thread_cpu.tv_nsec);
   REXLOG_INFO("gta4-level1-cpu: frame={} render-thread-cpu-ns={} dc-executions={} "
               "apply-ns={},{} applies={},{} geometry-ns={},{} geometries={},{}",
-              frame, clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID), f(counters.dc_executions),
+              frame, thread_cpu_ns, f(counters.dc_executions),
               f(timing.apply_ns[0]), f(timing.apply_ns[1]), f(timing.applies[0]), f(timing.applies[1]),
               f(timing.geometry_ns[0]), f(timing.geometry_ns[1]), f(timing.geometries[0]), f(timing.geometries[1]));
   if (!REXCVAR_GET(gta4_level1_rigid_entities)) return;

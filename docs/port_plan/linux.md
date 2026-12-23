@@ -60,7 +60,7 @@ legacy host on Linux (not yet exercised). A fresh `linux-release` configure
 contains only SDK targets; `gta4-recomp` still defines no executable on Linux
 until step 2.
 
-## 2. Linux executable target
+## 2. Linux executable target (done, links after step 3)
 
 `gta4-recomp/CMakeLists.txt` defines the executable only inside
 `if(APPLE AND LIBERTY_RECOMP_TARGET_PLATFORM STREQUAL "desktop")`. Extend the
@@ -89,6 +89,22 @@ condition to Linux desktop and split the block:
 
 Done when: the target links, and the binary, `librexruntime.so` and both
 `librexgpu-*.so` plugins sit in one directory.
+
+Result: `gta4-recomp/CMakeLists.txt` builds `LibertyRecomp` on Linux (macOS
+bundle steps unchanged, now under `if(APPLE)`). Everything compiles, including
+all 84 generated files with `-mcmodel=large`; the link fails only on the 12
+symbols of the three Objective-C++ features (step 3). Fixes this step needed
+beyond the plan:
+
+- `gta4_native_hooks.cpp` blocked the render thread with Darwin's
+  `os_sync_wait_on_address`. It now goes through `WaitOnWord`/`WakeAllOnWord`,
+  which use `os_sync` on macOS (same calls as before) and shared `futex` on
+  Linux.
+- `gta4_scene_level1.inc` logged thread CPU time with Darwin's
+  `clock_gettime_nsec_np`; it now uses POSIX `clock_gettime`.
+- `rexglue_configure_target` (`glue/rexglue-sdk-main/cmake/rexglue_helpers.cmake`)
+  copied `librexruntime` and `libTracyClient` next to the host only on Apple.
+  It now does so on all Unix platforms, because the host's RPATH is `$ORIGIN`.
 
 ## 3. Linux versions of the three Objective-C++ features
 
