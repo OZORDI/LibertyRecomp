@@ -301,7 +301,7 @@ Linux now means the Graine consumer (step 1), but they lacked its tools.
   (only `linux-release`). Debug builds of the 171 MB of generated code may
   need more disk or time than the release job.
 
-## 9. Cleanup
+## 9. Cleanup (done for Linux)
 
 - Windows also builds the legacy host. Decide whether it moves next or keeps
   the legacy path.
@@ -312,3 +312,33 @@ Linux now means the Graine consumer (step 1), but they lacked its tools.
   `LibertyRecomp/CMakeLists.txt`.
 - Harmless either way: the o1heap guard in `thirdparty/CMakeLists.txt` and the
   `<cstdint>` include in `tools/liberty_debugger/command_parser.h`.
+
+Result:
+
+- The legacy-host edits listed above were never committed. They are now
+  reverted, including the o1heap guard and the `<cstdint>` include. Upstream
+  PR #11 (`linux-build-fixes`) takes the legacy host on Linux further: OpenSSL
+  AES, a vendored o1heap v3, `dlfcn.h` and the ImGui `SDL_ENABLE_OLD_NAMES`
+  fix. It still links an empty function table, so it does not run the game.
+  This branch leaves the legacy host to that PR. `-DLIBERTY_RECOMP_LEGACY_HOST=ON`
+  on Linux therefore fails the same way it does on `main`.
+- Windows is unchanged and still builds the legacy host. Moving it to the
+  Graine consumer would need Windows versions of the futex shim in
+  `gta4_native_hooks.cpp`, the thread CPU clock in `gta4_scene_level1.inc`
+  and the stand-ins from step 3, plus resource staging. That is a separate
+  port for the maintainers to decide on.
+
+## Open follow-ups
+
+- A real user music player for Linux (SDL3 audio with the bundled FFmpeg),
+  replacing the `HasTracks() == false` stand-in from step 3.
+- Run both workflows from step 8 on GitHub, including the never-built
+  `linux-debug` preset.
+- AppImage or Flatpak packaging on top of the `LibertyRecomp` install
+  component.
+- The setup dialog's font is missing the separator glyph (step 6).
+- Optional: an installer shortcut that takes a title update folder holding
+  one STFS package, so **Select Folder** works for TU8 (step 6). This would
+  also change macOS.
+- Step 5's memory snapshot was skipped; the in-game runs in step 6 showed no
+  memory problems.
