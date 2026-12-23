@@ -124,7 +124,7 @@ links, and `out/build/linux-release/LibertyRecomp/` contains the executable
 plugins; `ldd` resolves every dependency. `shaders/vulkan-temporal.bin` is
 staged only when FSR 3 or DLSS is enabled, which matches macOS.
 
-## 4. Resource layout without an app bundle (done; runtime check in step 6)
+## 4. Resource layout without an app bundle (done)
 
 1. Five call sites build `GetExecutableFolder().parent_path() / "Resources"`:
    `gta4_app.cpp:1106`, `gta4_font_selection_trace.cpp:147`,
@@ -163,7 +163,7 @@ atlases and touch icons have no fallback.
   `REXGLUE_ENABLE_FIDELITYFX=ON` (OFF by default); DLSS and XeSS only with
   their SDKs.
 
-## 6. First-run milestones
+## 6. First-run milestones (1–3 and 5 done on xenos; 4 open)
 
 1. The window opens and the setup dialog appears. The data root is
    `$XDG_DATA_HOME/LibertyRecomp`, falling back to
@@ -174,6 +174,22 @@ atlases and touch icons have no fallback.
 4. The game boots to the main menu with `gta4-native`, the least-tested pair
    (on macOS it runs through MoltenVK and is not the default).
 5. In game: loading, audio, SDL3 controller input and saves.
+
+Result (2026-12-23, CachyOS, KDE Wayland, `--gpu_plugin=xenos`): milestones 1,
+2, 3 and 5 pass. The setup dialog opened, and the base game (extracted folder)
+plus the TU8 package installed 6.7 GB into `~/.local/share/LibertyRecomp`. That
+also checks the step 4 resources at run time: the AES key and the button
+prompts. The game reached the main menu and in-game play, with working audio
+and input. No code changes were needed. Notes:
+
+- The title update must be chosen with **Select File** on the STFS package
+  (`TU_1A581VI_000000K000000.0000000000205`). **Select Folder** treats the
+  folder as extracted files and fails with "The title update must contain
+  exactly one default.xexp." The macOS app behaves the same way.
+- Release builds log nothing unless started with `--diagnostics` (optionally
+  `--diagnostics_categories=...`). `--log_file` alone has no effect.
+- Some separator characters in the setup dialog's detection line render as
+  `?`: a glyph is missing from the dialog font. This is cosmetic.
 
 Likely problem areas: the code model (step 0.4), the 4 GB guest memory mapping,
 the SIGSEGV-based MMIO handler, and Vulkan capability checks on RADV.
