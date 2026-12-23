@@ -1,0 +1,168 @@
+# Linux port of the Graine (macOS) consumer
+
+Goal: build and run the actively developed consumer in
+`glue/rexglue-sdk-main/gta4-recomp` on Linux x86-64, instead of the legacy
+`LibertyRecomp/` host that the Linux and Windows presets build today.
+
+Status legend: **done**, **in progress**, **todo**.
+
+## Background
+
+- The `linux-*` presets build the legacy host (`LibertyRecomp/` +
+  `LibertyRecompLib/`). It was not migrated when the vendored SDK was replaced
+  (a1d3a84d, 2026-07-18) and no longer compiles: its `main.cpp` drives
+  `rex::Runtime` through APIs that were removed, and its renderer
+  (`gpu/video.cpp`, Plume) has been mostly frozen since September 2026.
+- The macOS consumer (`gta4-recomp/src`) is almost entirely portable C++: only
+  three Objective-C++ files (~510 lines: Game Center, user music, microphone
+  permission). Its default renderer off macOS is already `gta4-native`
+  (`gta4_renderer_policy.h`), a Vulkan renderer that macOS runs through
+  MoltenVK.
+- Metal-only (`src/graphics/gta4_metal`, built only on Apple): the native scene
+  renderer, sun lighting and shadows, GTAO and contact shadows, TAA, MetalFX.
+  These are not expected on Linux.
+- The `repository-checks.yml` desktop workflow has never passed (14 failures,
+  1 cancellation), so the Linux build has no CI baseline.
+
+## 0. Shared build-system fixes
+
+| # | Step | Where | Status |
+|---|---|---|---|
+| 0.1 | glslang calls `find_package(PythonInterp)`. vcpkg's `find_package` macro carries the top-level CMP0148=NEW policy, so CMake 4.x hides the legacy module. Add a FindPython3-based shim. | `glue/rexglue-sdk-main/cmake/compat/FindPythonInterp.cmake`, loaded before `add_subdirectory(glslang)` in `glue/rexglue-sdk-main/thirdparty/CMakeLists.txt` | done |
+| 0.2 | snappy uses `_mm256_*` under `#if defined(__AVX__)` without including `<immintrin.h>`; `-march=sandybridge` defines `__AVX__`. Force-include the header for snappy on x86-64. | `glue/rexglue-sdk-main/thirdparty/CMakeLists.txt` (snappy block) | done |
+| 0.3 | The bundled DXC 1.8 (`tools/XenosRecomp/thirdparty/dxc-bin/bin/x64/dxc-linux`) segfaults compiling `LibertyRecompLib/shader_overrides/bink/ps_bink.hlsl`, the same crash the macOS branch works around. Prefer a host DXC (1.10, `directx-shader-compiler`) on Linux and fall back to the bundled one. | `glue/rexglue-sdk-main/src/graphics/CMakeLists.txt` (Linux DXC branch) | done: CMake prefers a host `dxc` (verified with DXC 1.10 from `directx-shader-compiler`) and warns when only the bundled one is found |
+| 0.4 | `toolchains/linux-clang.cmake` sets `CMAKE_SYSTEM_PROCESSOR` only when `VCPKG_TARGET_ARCHITECTURE` is known, which is not the case for the top-level configure. It ends up empty, so the SDK compiles with `-mcmodel=small` although Linux x86-64 needs `-mcmodel=large` for the recompiled image (`glue/rexglue-sdk-main/CMakeLists.txt:117`). Fall back to the host processor. | `toolchains/linux-clang.cmake` | done: `CMAKE_SYSTEM_PROCESSOR=x86_64`, not cross-compiling, all compile lines use `-mcmodel=large` (needs a fresh configure) |
+
+Done when: `rexgpu-gta4-native` and `rexgpu-xenos` build on Linux, and compile
+lines show `-mcmodel=large`.
+
+Result: both plugins, `librexruntime.so` and `libTracyClient.so` build into
+`glue/rexglue-sdk-main/out/linux-amd64/` (previously `out/linux-/`, because the
+processor was empty).
+
+## 1. Route Linux desktop builds to the Graine consumer
+
+1. In the top-level `CMakeLists.txt` (lines 27-32), generalize
+   `LIBERTY_RECOMP_GRAINE_MAC` into a consumer switch that is ON for Apple
+   desktop and Linux desktop. Add an option to keep building the legacy host.
+2. Keep `cmake/CheckMacOSToolchain.cmake` Apple-only. Make the
+   `FMT_USE_CONSTEVAL` definition, the vcpkg check and the early `return()`
+   follow the new switch.
+3. Keep the `linux-*` presets and the vcpkg toolchain; vcpkg already supplies
+   curl, OpenSSL and zlib.
+
+Done when: `cmake --preset linux-release` configures only `glue/`.
+
+## 2. Linux executable target
+
+`gta4-recomp/CMakeLists.txt` defines the executable only inside
+`if(APPLE AND LIBERTY_RECOMP_TARGET_PLATFORM STREQUAL "desktop")`. Extend the
+condition to Linux desktop and split the block:
+
+- Shared: all `src/*.cpp` sources, the four generated `gta4_scene_*.inc`
+  steps, include directories, compile definitions, the `-O0` override for
+  `generated/gta4_register.cpp`, the link libraries (`rex::runtime`, xxHash,
+  CURL, OpenSSL Crypto, SDL3, utf8cpp, zlib), and
+  `liberty_stage_vulkan_temporal_archive` (it already copies to
+  `<exe>/shaders/` for non-bundle targets).
+- Rust `scene_view` object: use `--target x86_64-unknown-linux-gnu` instead of
+  `${arch}-apple-darwin`, drop `MACOSX_DEPLOYMENT_TARGET`, and keep `lipo`
+  Apple-only.
+- Apple-only: entitlements, `.icns`, every `MACOSX_PACKAGE_LOCATION` and
+  `MACOSX_BUNDLE*` property, the `.mm` sources and `-fobjc-arc`, the
+  AVFoundation and GameKit frameworks, `MetalShaderArchive`, the Metal pass
+  library, MoltenVK staging, `BundleMacOSRuntime.cmake`, `codesign` and
+  `verify_macos_bundle.py`.
+- Renderer plugins on Linux:
+  `rexglue_configure_target(LibertyRecomp GPU_PLUGINS xenos gta4-native)`.
+- Output: `${CMAKE_BINARY_DIR}/LibertyRecomp/`, with no spaces in the file
+  name. The rpath is already `$ORIGIN`.
+- `GTA4_RECOMP_ASSET_XEX` must stay defined: `gta4_app.h:27` checks only that
+  it is defined.
+
+Done when: the target links, and the binary, `librexruntime.so` and both
+`librexgpu-*.so` plugins sit in one directory.
+
+## 3. Linux versions of the three Objective-C++ features
+
+| Feature | Interface | Linux v1 | Later |
+|---|---|---|---|
+| Game Center achievements | `achievement_bridge_gc.h` (`Initialize`, `SubmitAchievement`; called only from `gta4_app.cpp`) | no-op stub | none needed |
+| Microphone permission | `network/gta4_microphone_permission.h` | return `kAuthorized`, call `completion()` immediately | none needed |
+| User music player | `input/user_music_player.h` (pimpl; used by `gta4_app.cpp:803-808` and `gta4_input_hooks.cpp`) | stub with `HasTracks() == false` | SDL3 audio with the bundled FFmpeg (`.mp3`, `.flac`, `.wav`, `.m4a`, `.aac`, `.aiff`) |
+
+CMake selects the `.mm` file on Apple and the `.cpp` file elsewhere.
+
+## 4. Resource layout without an app bundle
+
+1. Five call sites build `GetExecutableFolder().parent_path() / "Resources"`:
+   `gta4_app.cpp:1106`, `gta4_font_selection_trace.cpp:147`,
+   `install/gta4_installer.cpp:418`, `rpf_button_prompts.cpp:460` and `:478`.
+   Replace them with one helper (for example `gta4::BundledResourceRoot()`)
+   that returns `<exe>/../Resources` on macOS and `<exe>/resources` elsewhere,
+   matching the renderer's Linux layout (`<exe>/shaders/`).
+2. Copy these into `<exe>/resources/` after each build: button prompts (9
+   variants from `LibertyRecompLib/private/button_prompts`), font atlases
+   (including `tlad/` and `tbogt/`), `res/touch_icons/*.png` and
+   `LibertyRecompLib/aes_key.bin`. The installer refuses to run without the
+   key.
+
+Done when: button prompts and fonts load and the installer finds the key.
+
+## 5. Renderer bring-up
+
+- Already handled in the code: the non-Mac default is `gta4-native`; the
+  frontend hides the Metal, MetalFX and TAA choices
+  (`gta4_frontend_hooks.cpp:239-353`); startup falls back when the Metal
+  backend is absent (`gta4_app.cpp:686-728`).
+- The Apple-only code in `gta4_native` has non-Mac paths. The process memory
+  snapshot (`graphics_system.cpp:953`) returns zeros off macOS; a
+  `/proc/self/status` version can be added for the profiling overlay.
+- Keep `--gpu_plugin=xenos` as the fallback renderer.
+- Expected on Linux: FSR1, SMAA, sun shafts, MSAA and SSAA. FSR 3 only with
+  `REXGLUE_ENABLE_FIDELITYFX=ON` (OFF by default); DLSS and XeSS only with
+  their SDKs.
+
+## 6. First-run milestones
+
+1. The window opens and the setup dialog appears. The data root is
+   `$XDG_DATA_HOME/LibertyRecomp`, falling back to
+   `~/.local/share/LibertyRecomp` (`src/core/filesystem_posix.cpp`).
+2. The base game installs from an extracted folder or ISO, with the TU8
+   package matching the disc's media ID.
+3. The game boots to the main menu with `--gpu_plugin=xenos`.
+4. The game boots to the main menu with `gta4-native`, the least-tested pair
+   (on macOS it runs through MoltenVK and is not the default).
+5. In game: loading, audio, SDL3 controller input and saves.
+
+Likely problem areas: the code model (step 0.4), the 4 GB guest memory mapping,
+the SIGSEGV-based MMIO handler, and Vulkan capability checks on RADV.
+Useful tools: `lldb`, RenderDoc and the Vulkan validation layers.
+
+## 7. Packaging
+
+- `install()` rules for the binary, the `.so` files, `resources/` and
+  `shaders/`.
+- The SDK plugins link with an absolute `RUNPATH` to
+  `glue/rexglue-sdk-main/out/linux-amd64`; installed copies need `$ORIGIN`.
+- Desktop entry: `LibertyRecomp/res/linux/io.github.ozordi.libertyrecomp.desktop`
+  plus a PNG icon from `LibertyRecomp/res/icons`.
+- Later: AppImage or Flatpak.
+
+## 8. CI
+
+- Point the Ubuntu and Arch jobs in `.github/workflows/repository-checks.yml`
+  at the new target.
+- Optionally add `build-linux.yml`, modeled on `build-macos.yml`.
+
+## 9. Cleanup
+
+- Windows also builds the legacy host. Decide whether it moves next or keeps
+  the legacy path.
+- Changes that only help the legacy host can be kept or reverted after that
+  decision: `LibertyRecomp/cpu/ppc_legacy_aliases.h` and its includes in
+  `stdafx.h` and `cpu/ppc_context.h`, the Linux AES branch in
+  `LibertyRecomp/install/rpf_extractor.cpp`, and the Rijndael lines in
+  `LibertyRecomp/CMakeLists.txt`.
+- Harmless either way: the o1heap guard in `thirdparty/CMakeLists.txt` and the
+  `<cstdint>` include in `tools/liberty_debugger/command_parser.h`.

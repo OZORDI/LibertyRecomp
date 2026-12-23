@@ -226,9 +226,32 @@ if(REXGLUE_USE_VULKAN)
             endif()
         endif()
     elseif(CMAKE_HOST_UNIX AND GTA4_NATIVE_DXC_ARCH STREQUAL "x64")
-        set(GTA4_NATIVE_DXC "${GTA4_NATIVE_DXC_ROOT}/bin/x64/dxc-linux")
-        if(NOT GTA4_NATIVE_DXC_LIBRARY_PATH)
-            set(GTA4_NATIVE_DXC_LIBRARY_PATH "${GTA4_NATIVE_DXC_ROOT}/lib/x64")
+        # The bundled DXC 1.8 segfaults on GTA IV's Bink pixel shaders here too
+        # (see the macOS branch). Prefer a distro DXC (e.g. Arch
+        # directx-shader-compiler 1.10) with its own libdxcompiler, and keep the
+        # bundled compiler as a fallback.
+        find_program(GTA4_NATIVE_HOST_DXC NAMES dxc
+            HINTS "$ENV{VULKAN_SDK}/bin" NO_CACHE)
+        if(GTA4_NATIVE_HOST_DXC)
+            set(GTA4_NATIVE_DXC "${GTA4_NATIVE_HOST_DXC}")
+            if(NOT GTA4_NATIVE_DXC_LIBRARY_PATH)
+                find_library(GTA4_NATIVE_HOST_DXCOMPILER NAMES dxcompiler
+                    HINTS "$ENV{VULKAN_SDK}/lib" NO_CACHE)
+                if(GTA4_NATIVE_HOST_DXCOMPILER)
+                    get_filename_component(GTA4_NATIVE_DXC_LIBRARY_PATH
+                        "${GTA4_NATIVE_HOST_DXCOMPILER}" DIRECTORY)
+                endif()
+            endif()
+            message(STATUS "gta4-native shader overrides: using host DXC ${GTA4_NATIVE_DXC}")
+        else()
+            set(GTA4_NATIVE_DXC "${GTA4_NATIVE_DXC_ROOT}/bin/x64/dxc-linux")
+            if(NOT GTA4_NATIVE_DXC_LIBRARY_PATH)
+                set(GTA4_NATIVE_DXC_LIBRARY_PATH "${GTA4_NATIVE_DXC_ROOT}/lib/x64")
+            endif()
+            message(WARNING
+                "gta4-native shader overrides: no host DXC found; the bundled DXC 1.8 "
+                "is known to crash on the Bink shaders. Install a newer DXC "
+                "(e.g. directx-shader-compiler).")
         endif()
     endif()
 

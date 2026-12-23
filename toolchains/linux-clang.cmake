@@ -48,6 +48,13 @@ if(NOT _VCPKG_LINUX_CLANG_TOOLCHAIN)
         set(CMAKE_SYSTEM_PROCESSOR aarch64 CACHE STRING "")
         set(CLANG_TARGET aarch64-unknown-linux-gnu)
     endif()
+    # Only vcpkg's port builds pass VCPKG_TARGET_ARCHITECTURE. For the top-level
+    # configure, setting CMAKE_SYSTEM_NAME above makes CMake treat the build as a
+    # cross build and leave CMAKE_SYSTEM_PROCESSOR empty, which silently disables
+    # architecture checks such as the SDK's x86-64 -mcmodel=large selection.
+    if(NOT CMAKE_SYSTEM_PROCESSOR)
+        set(CMAKE_SYSTEM_PROCESSOR "${CMAKE_HOST_SYSTEM_PROCESSOR}" CACHE STRING "")
+    endif()
     if(DEFINED CLANG_TARGET)
         set(CMAKE_C_COMPILER_TARGET ${CLANG_TARGET})
         set(CMAKE_CXX_COMPILER_TARGET ${CLANG_TARGET})
