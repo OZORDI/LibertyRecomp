@@ -70,7 +70,13 @@ jobs:
             libxcursor-dev libxi-dev libxinerama-dev libxext-dev libxkbcommon-dev \
             libwayland-dev wayland-protocols libdecor-0-dev libasound2-dev libpulse-dev \
             libdbus-1-dev libusb-1.0-0-dev libssl-dev libcurl4-openssl-dev libvulkan-dev \
-            glslang-tools spirv-tools nasm
+            glslang-tools spirv-tools nasm \
+            libaudio-dev libfribidi-dev libjack-dev libsndio-dev libxfixes-dev libxss-dev \
+            libxtst-dev libdrm-dev libgbm-dev libgl1-mesa-dev libgles2-mesa-dev \
+            libegl1-mesa-dev libibus-1.0-dev libudev-dev libthai-dev libpipewire-0.3-dev \
+            liburing-dev
+          # The last group completes SDL3's list (thirdparty/sdl3/docs/README-linux.md);
+          # SDL3's configure stops when an enabled X11 extension such as XScrnSaver is missing.
           echo "/usr/lib/llvm-$LLVM_VERSION/bin" >> "$GITHUB_PATH"
 
       - name: Install DXC
