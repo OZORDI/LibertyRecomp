@@ -211,7 +211,7 @@ Likely problem areas: the code model (step 0.4), the 4 GB guest memory mapping,
 the SIGSEGV-based MMIO handler, and Vulkan capability checks on RADV.
 Useful tools: `lldb`, RenderDoc and the Vulkan validation layers.
 
-## 7. Packaging
+## 7. Packaging (done; AppImage or Flatpak later)
 
 - `install()` rules for the binary, the `.so` files, `resources/` and
   `shaders/`.
@@ -220,6 +220,40 @@ Useful tools: `lldb`, RenderDoc and the Vulkan validation layers.
 - Desktop entry: `LibertyRecomp/res/linux/io.github.ozordi.libertyrecomp.desktop`
   plus a PNG icon from `LibertyRecomp/res/icons`.
 - Later: AppImage or Flatpak.
+
+Result:
+
+- `RUNPATH`: `rexglue_configure_target` now gives the SDK libraries it stages
+  (`rexruntime`, `TracyClient` and the requested GPU plugins) the RUNPATH
+  `$ORIGIN`, through `_rexglue_use_origin_rpath` in
+  `cmake/rexglue_helpers.cmake`. CMake's `CMAKE_BUILD_RPATH_USE_ORIGIN` did not
+  cover them, because the SDK writes its libraries outside the consumer's
+  build tree. They depend only on one another, so `$ORIGIN` works both in
+  `out/linux-amd64` and next to the game. Imported targets from an installed
+  SDK are left unchanged.
+- Install: `cmake --install out/build/linux-release --component LibertyRecomp
+  [--prefix <prefix>]` installs:
+  - `<prefix>/lib/LibertyRecomp/`: the staged folder, with the executable, the
+    SDK libraries and `resources/`. A temporal shader archive or FidelityFX,
+    DLSS or XeSS runtimes are included when a build stages them.
+  - `<prefix>/bin/LibertyRecomp`: a relative symlink to the executable. The
+    executable finds its folder through `/proc/self/exe`.
+  - The desktop entry and the hicolor icons from 16 to 512 px.
+
+  A plain `cmake --install` without `--component` also installs the
+  third-party projects' headers and static libraries (fmt, spdlog, SDL3 and
+  others) and fails on the missing `libSDL3_test.a`. Use the component.
+- Logs: with `--diagnostics`, the log folder was next to the executable, which
+  is usually read-only once installed. Linux now uses the user folder, as
+  macOS does: `$XDG_DATA_HOME/Liberty Recompiled/logs` (`src/ui/rex_app.cpp`).
+  That is the SDK's per-app folder, named after the display name. Game data
+  stays in `$XDG_DATA_HOME/LibertyRecomp`.
+- Verified: a test install to a separate prefix resolves every library
+  inside `<prefix>/lib/LibertyRecomp`. Started through the `bin` symlink with
+  `--gpu_plugin=gta4-native`, it loaded the plugins and resources from that
+  prefix and reached the game.
+- `--diagnostics_categories=logging` keeps the general log (about 300 KB for
+  half a minute) without the renderer traces.
 
 ## 8. CI
 

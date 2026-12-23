@@ -379,6 +379,43 @@ if(GTA4_RECOMP_DESKTOP_APP)
         # Restage when only a resource changes, as the macOS bundle does.
         set_property(TARGET LibertyRecomp APPEND PROPERTY LINK_DEPENDS
             ${GTA4_RECOMP_LINUX_RESOURCES})
+
+        # Install (component LibertyRecomp):
+        #   <prefix>/lib/LibertyRecomp/  the staged folder: executable, SDK
+        #                                libraries ($ORIGIN RUNPATH), resources/
+        #   <prefix>/bin/LibertyRecomp   symlink to the executable, which finds
+        #                                its folder through /proc/self/exe
+        #   <prefix>/share/applications and share/icons/hicolor
+        # The game keeps all mutable data under $XDG_DATA_HOME/LibertyRecomp,
+        # so the prefix may be read-only.
+        include(GNUInstallDirs)
+        set(GTA4_RECOMP_INSTALL_DIR "${CMAKE_INSTALL_LIBDIR}/LibertyRecomp")
+        set(GTA4_RECOMP_APP_ID "io.github.ozordi.libertyrecomp")
+        install(DIRECTORY "${CMAKE_BINARY_DIR}/LibertyRecomp/"
+            DESTINATION "${GTA4_RECOMP_INSTALL_DIR}"
+            USE_SOURCE_PERMISSIONS
+            COMPONENT LibertyRecomp
+            PATTERN "logs" EXCLUDE)
+        file(RELATIVE_PATH GTA4_RECOMP_BIN_LINK
+            "/prefix/${CMAKE_INSTALL_BINDIR}"
+            "/prefix/${GTA4_RECOMP_INSTALL_DIR}/LibertyRecomp")
+        install(CODE "
+            set(_gta4_bin \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_BINDIR}\")
+            file(MAKE_DIRECTORY \"\${_gta4_bin}\")
+            message(STATUS \"Installing: \${_gta4_bin}/LibertyRecomp -> ${GTA4_RECOMP_BIN_LINK}\")
+            file(CREATE_LINK \"${GTA4_RECOMP_BIN_LINK}\" \"\${_gta4_bin}/LibertyRecomp\" SYMBOLIC)
+            " COMPONENT LibertyRecomp)
+        install(FILES
+            "${LIBERTY_RECOMP_WORKSPACE_ROOT}/LibertyRecomp/res/linux/${GTA4_RECOMP_APP_ID}.desktop"
+            DESTINATION "${CMAKE_INSTALL_DATADIR}/applications"
+            COMPONENT LibertyRecomp)
+        foreach(icon_size 16 24 32 48 64 128 256 512)
+            install(FILES
+                "${LIBERTY_RECOMP_WORKSPACE_ROOT}/LibertyRecomp/res/icons/png/${icon_size}.png"
+                DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/${icon_size}x${icon_size}/apps"
+                RENAME "${GTA4_RECOMP_APP_ID}.png"
+                COMPONENT LibertyRecomp)
+        endforeach()
     endif()
 
     if(APPLE)
