@@ -349,6 +349,36 @@ if(GTA4_RECOMP_DESKTOP_APP)
             OUTPUT_NAME "LibertyRecomp"
             RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/LibertyRecomp"
         )
+
+        # Stage the bundle resources beside the executable. Each file's
+        # MACOSX_PACKAGE_LOCATION ("Resources/<dir>") names its place in the
+        # macOS bundle; Linux uses the same layout under resources/ (see
+        # src/gta4_resource_paths.h).
+        set(GTA4_RECOMP_LINUX_RESOURCES
+            ${LIBERTY_BUTTON_PROMPT_RESOURCES}
+            ${LIBERTY_VECTOR_FONT_RESOURCES}
+            ${LIBERTY_TOUCH_ICON_RESOURCES}
+            ${LIBERTY_RPF_AES_KEY_RESOURCES}
+        )
+        set(GTA4_RECOMP_RESOURCE_COMMANDS)
+        foreach(resource IN LISTS GTA4_RECOMP_LINUX_RESOURCES)
+            get_source_file_property(resource_location "${resource}" MACOSX_PACKAGE_LOCATION)
+            if(NOT resource_location MATCHES "^Resources(/|$)")
+                message(FATAL_ERROR "No bundle location for resource ${resource}")
+            endif()
+            string(REGEX REPLACE "^Resources" "resources" resource_location "${resource_location}")
+            set(resource_dir "$<TARGET_FILE_DIR:LibertyRecomp>/${resource_location}")
+            list(APPEND GTA4_RECOMP_RESOURCE_COMMANDS
+                COMMAND "${CMAKE_COMMAND}" -E make_directory "${resource_dir}"
+                COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${resource}" "${resource_dir}/")
+        endforeach()
+        add_custom_command(TARGET LibertyRecomp POST_BUILD
+            ${GTA4_RECOMP_RESOURCE_COMMANDS}
+            COMMENT "Staging LibertyRecomp resources..."
+            VERBATIM)
+        # Restage when only a resource changes, as the macOS bundle does.
+        set_property(TARGET LibertyRecomp APPEND PROPERTY LINK_DEPENDS
+            ${GTA4_RECOMP_LINUX_RESOURCES})
     endif()
 
     if(APPLE)

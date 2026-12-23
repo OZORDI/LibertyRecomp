@@ -1,4 +1,5 @@
 #include "gta4_installer.h"
+#include "../gta4_resource_paths.h"
 
 #include <algorithm>
 #include <array>
@@ -415,7 +416,7 @@ bool CheckedAdd(uint64_t value, uint64_t& total) {
 
 std::optional<std::filesystem::path> FindRpfAesKey() {
   const std::array candidates = {
-      rex::filesystem::GetExecutableFolder().parent_path() / "Resources" / "aes_key.bin",
+      gta4::BundledResourceRoot() / "aes_key.bin",
       std::filesystem::path(GTA4_RPF_AES_KEY_SOURCE),
   };
   for (const auto& candidate : candidates) {

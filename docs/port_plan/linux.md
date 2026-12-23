@@ -124,7 +124,7 @@ links, and `out/build/linux-release/LibertyRecomp/` contains the executable
 plugins; `ldd` resolves every dependency. `shaders/vulkan-temporal.bin` is
 staged only when FSR 3 or DLSS is enabled, which matches macOS.
 
-## 4. Resource layout without an app bundle
+## 4. Resource layout without an app bundle (done; runtime check in step 6)
 
 1. Five call sites build `GetExecutableFolder().parent_path() / "Resources"`:
    `gta4_app.cpp:1106`, `gta4_font_selection_trace.cpp:147`,
@@ -139,6 +139,15 @@ staged only when FSR 3 or DLSS is enabled, which matches macOS.
    key.
 
 Done when: button prompts and fonts load and the installer finds the key.
+
+Result: `src/gta4_resource_paths.h` provides `gta4::BundledResourceRoot()`
+(`<exe>/../Resources` on Apple, unchanged; `<exe>/resources` elsewhere), used
+by all five call sites. On Linux a POST_BUILD step copies the same 77 files the
+macOS bundle carries, placing each by its `MACOSX_PACKAGE_LOCATION`: 9 button
+prompt variants, the font atlases with `tlad/` and `tbogt/`, 55 touch icons and
+`aes_key.bin`. The installer and button prompts also fall back to the source
+tree (`GTA4_RPF_AES_KEY_SOURCE`, `GTA4_BUTTON_PROMPT_ASSET_ROOT`); the font
+atlases and touch icons have no fallback.
 
 ## 5. Renderer bring-up
 
